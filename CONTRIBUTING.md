@@ -96,9 +96,19 @@ have independent files, Git indexes, and metadata. Only preparation before the
 operation under test is reusable; checkpoints, input identities, mutations,
 publication, and failure recovery execute in each scenario's own project.
 
-`tests/integration-sequencer.mjs` schedules the measured long-running integration
-modules first, including the short files that register shared scenarios. The
-scanner CLI and source-snapshot validation call the same `scanProject` function;
+`tests/integration-sequencer.mjs` assigns test files to the least-loaded shard,
+starting with the most expensive modules, and runs expensive modules first within
+each shard. Its weights come from the slower of the Ubuntu and Windows suite
+durations in [CI run 51040802865](https://github.com/KnowifyLab/Understand-Anything/actions/runs/51040802865),
+rounded up to five seconds for suites taking at least ten seconds. Split suites
+use the summed durations of their original test cases. Unlisted files
+have weight one. Repository-relative paths break ties, so input discovery order,
+checkout location, and local Vitest caches cannot change shard membership. When
+splitting or substantially changing a slow suite, refresh its weights from the
+uploaded JSON reports. Weights affect scheduling only; every discovered file
+runs exactly once across the shards.
+
+The scanner CLI and source-snapshot validation call the same `scanProject` function;
 in-process verification rescans the current filesystem on every call.
 Incremental preparation calls the same `extractImportMap` API as the import CLI.
 Filesystem and publication entry points load only their required core modules.
@@ -119,8 +129,9 @@ expects the command to reject its input. These tests retain real Git repositorie
 subprocesses, durable writes, and publication assertions.
 
 CI partitions root tests into three disjoint Vitest shards on each platform.
-Viewer tests run in the concurrent `checks` job alongside lint, core tests,
-browser validation, and Python tests. Only this job builds the viewer; the
+Viewer tests run in the concurrent `checks` job alongside core tests,
+browser validation, and Python tests. The Ubuntu checks job also runs lint.
+Only the checks jobs build the viewer; the
 three skill shards do not need its frontend bundle. Each root
 test step has 10 minutes and each job has 20 minutes. CI saves the JSON test
 results as `skill-test-results-<platform>-<shard>` artifacts for seven days.

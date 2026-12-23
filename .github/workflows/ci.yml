@@ -52,7 +52,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Lint
-        if: matrix.shard == 'checks'
+        if: matrix.shard == 'checks' && runner.os == 'Linux'
         run: pnpm lint
 
       - name: Build skill
