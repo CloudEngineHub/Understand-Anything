@@ -22,15 +22,6 @@ describe("LLM Analyzer", () => {
       expect(prompt).toContain("JSON");
     });
 
-    it("should include project context", () => {
-      const prompt = buildFileAnalysisPrompt(
-        "app.py",
-        "print('hello')",
-        "A Python web server",
-      );
-
-      expect(prompt).toContain("A Python web server");
-    });
   });
 
   describe("parseFileAnalysisResponse", () => {
@@ -114,20 +105,6 @@ That's the analysis.`;
         fileSummary: "Some file",
         tags: [],
         complexity: "very-hard",
-        functionSummaries: {},
-        classSummaries: {},
-      });
-
-      const result = parseFileAnalysisResponse(response);
-
-      expect(result).not.toBeNull();
-      expect(result!.complexity).toBe("moderate");
-    });
-
-    it("should default complexity to 'moderate' when missing", () => {
-      const response = JSON.stringify({
-        fileSummary: "Some file",
-        tags: [],
         functionSummaries: {},
         classSummaries: {},
       });

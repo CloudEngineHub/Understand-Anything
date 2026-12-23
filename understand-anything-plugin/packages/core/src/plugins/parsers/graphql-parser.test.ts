@@ -13,14 +13,10 @@ describe("GraphQLParser braceless definitions", () => {
     "}",
   ].join("\n");
 
-  it("does not borrow the line range of a later type for a scalar", () => {
+  it("keeps scalar and union ranges and fields separate from a later type", () => {
     const result = parser.analyzeFile("schema.graphql", content);
     const scalar = result.definitions!.find((d) => d.name === "DateTime");
     expect(scalar).toMatchObject({ kind: "scalar", lineRange: [1, 1] });
-  });
-
-  it("does not borrow fields of a later type for a union", () => {
-    const result = parser.analyzeFile("schema.graphql", content);
     const union = result.definitions!.find((d) => d.name === "SearchResult");
     expect(union).toMatchObject({ kind: "union", lineRange: [3, 3], fields: [] });
   });
