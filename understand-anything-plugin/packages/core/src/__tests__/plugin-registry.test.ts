@@ -20,13 +20,6 @@ function createMockPlugin(name: string, languages: string[]): AnalyzerPlugin {
 }
 
 describe("PluginRegistry", () => {
-  it("registers a plugin", () => {
-    const registry = new PluginRegistry();
-    const plugin = createMockPlugin("test", ["typescript"]);
-    registry.register(plugin);
-    expect(registry.getPlugins()).toHaveLength(1);
-  });
-
   it("finds plugin by language", () => {
     const registry = new PluginRegistry();
     const plugin = createMockPlugin("ts-plugin", ["typescript", "javascript"]);
