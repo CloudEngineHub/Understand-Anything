@@ -2,13 +2,10 @@ import { describe, expect, it } from "vitest";
 import { getLocale, locales, resolveLocaleKey } from "../locales";
 
 function keyShape(value: unknown): string[] {
-  if (Array.isArray(value)) {
-    return value.flatMap((item, index) => keyShape(item).map((key) => `${index}.${key}`));
-  }
   if (value !== null && typeof value === "object") {
     return Object.keys(value as Record<string, unknown>)
       .sort()
-      .flatMap((key) => keyShape((value as Record<string, unknown>)[key]).map((child) => `${key}.${child}`));
+      .flatMap((key) => [key, ...keyShape((value as Record<string, unknown>)[key]).map((child) => `${key}.${child}`)]);
   }
   return [];
 }
@@ -30,7 +27,10 @@ describe("resolveLocaleKey", () => {
 
 describe("locales", () => {
   it("exposes a Vietnamese locale with the English key shape", () => {
-    expect(keyShape(locales.vi)).toEqual(keyShape(locales.en));
+    const expectedKeys = keyShape(locales.en);
+    expect(expectedKeys).toContain("common.loading");
+    expect(expectedKeys).toContain("onboarding.steps.0.title");
+    expect(keyShape(locales.vi)).toEqual(expectedKeys);
     expect(locales.vi.onboarding.steps).toHaveLength(locales.en.onboarding.steps.length);
   });
 
