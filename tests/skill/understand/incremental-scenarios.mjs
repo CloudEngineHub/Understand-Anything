@@ -562,7 +562,7 @@ export const fullCheckpointTests = () => describe('durable incremental batch che
     const installation = mkdtempSync(join(tmpdir(), 'ua-resume-installation-'));
     roots.push(installation);
     const plugin = join(repoRoot, 'understand-anything-plugin');
-    for (const directory of ['skills/understand', 'scripts', 'agents', 'hooks', 'packages/core/src', 'packages/core/scripts']) {
+    for (const directory of ['skills/understand', 'scripts', 'agents', 'hooks', 'packages/core/src', 'packages/core/dist', 'packages/core/scripts']) {
       cpSync(join(plugin, directory), join(installation, directory), { recursive: true });
     }
     cpSync(join(plugin, 'package.json'), join(installation, 'package.json'));
@@ -571,7 +571,8 @@ export const fullCheckpointTests = () => describe('durable incremental batch che
     for (const directory of ['', 'packages/core']) {
       symlinkSync(join(plugin, directory, 'node_modules'), join(installation, directory, 'node_modules'), 'junction');
     }
-    run(process.execPath, [join(installation, 'packages/core/scripts/build.mjs')], installation);
+    expect(run(process.execPath, [join(installation, 'scripts/check-core-build.mjs')], installation).stdout)
+      .toContain('Plugin core build is current.');
     const helper = pathToFileURL(join(installation, 'skills/understand/analysis-resume.mjs')).href;
     const preparation = `import { captureAnalysisIdentity } from ${JSON.stringify(helper)};
       import { readFileSync } from 'node:fs';
