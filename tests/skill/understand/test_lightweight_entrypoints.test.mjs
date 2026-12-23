@@ -6,6 +6,25 @@ import { execFileSyncWithTimeout } from '../../helpers/process.mjs';
 const plugin = resolve('understand-anything-plugin');
 
 describe('analysis entry point dependencies', () => {
+  it('imports callable pipeline APIs from eval with a positional project argument', () => {
+    const entries = [
+      ['prepare-incremental.mjs', 'prepareIncremental'],
+      ['finalize-incremental.mjs', 'finalizeIncremental'],
+      ['compute-batches.mjs', 'computeBatches'],
+      ['prepare-structure.mjs', 'prepareStructure'],
+      ['materialize-batch.mjs', 'materializeBatch'],
+      ['complete-batch.mjs', 'completeBatch'],
+      ['finalize-full.mjs', 'finalizeFull'],
+      ['validate-full-analysis.mjs', 'validateFullAnalysisRun'],
+    ].map(([module, name]) => [pathToFileURL(resolve(plugin, 'skills/understand', module)).href, name]);
+    const source = `const entries = ${JSON.stringify(entries)};
+      const results = [];
+      for (const [url, name] of entries) results.push(typeof (await import(url))[name]);
+      console.log(JSON.stringify(results));`;
+    const result = execFileSyncWithTimeout(process.execPath, ['--input-type=module', '-e', source, 'project-does-not-exist'], { encoding: 'utf8' });
+    expect(JSON.parse(result)).toEqual(entries.map(() => 'function'));
+  });
+
   it.each([
     'skills/understand/scan-project.mjs',
     'skills/understand/full-analysis-contract.mjs',

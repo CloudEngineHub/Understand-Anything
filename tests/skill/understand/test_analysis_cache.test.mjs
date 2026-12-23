@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { AnalysisRuntime } from '../../../understand-anything-plugin/scripts/lib/analysis-runtime.mjs';
 import { extractStructure } from '../../../understand-anything-plugin/skills/understand/extract-structure.mjs';
+import { prepareStructure } from '../../../understand-anything-plugin/skills/understand/prepare-structure.mjs';
 import { materializeAnalysis } from '../../../understand-anything-plugin/scripts/lib/materialize-analysis.mjs';
 
 const scriptRoot = resolve('understand-anything-plugin/skills/understand');
@@ -90,7 +91,7 @@ describe('shared analysis cache', () => {
     expect(() => materializeAnalysis(root, extraction, annotations)).toThrow('Source changed');
   });
 
-  it('prepares real batches with reusable workers and records the run identity and dispatch order', () => {
+  it('prepares identical real batches serially and with reusable workers', async () => {
     const root = fixture({ 'a.ts': 'export function a() { return 1; }\n', 'b.ts': 'export function b() { return a(); }\n' });
     const directory = join(root, '.ua', 'intermediate');
     mkdirSync(directory, { recursive: true });
@@ -104,11 +105,24 @@ describe('shared analysis cache', () => {
     expect(schedule).toMatchObject({ runId: 'worker-test', manifestDigest });
     expect(schedule.batches).toHaveLength(2);
     expect(schedule.batches[0].inputBytes).toBeGreaterThanOrEqual(schedule.batches[1].inputBytes);
+    const workerStructures = schedule.batches.map(entry => JSON.parse(readFileSync(join(directory, entry.structurePath), 'utf8')));
     for (const entry of schedule.batches) {
       const structure = JSON.parse(readFileSync(join(directory, entry.structurePath), 'utf8'));
       expect(structure).toMatchObject({ runId: 'worker-test', batchIndex: entry.batchIndex, analysisStatus: 'complete' });
       expect(structure.results[0].functions).toHaveLength(1);
     }
+    rmSync(join(root, '.ua', 'cache'), { recursive: true });
+    for (const entry of schedule.batches) rmSync(join(directory, entry.structurePath));
+    const serial = await prepareStructure(root, { concurrency: 1 });
+    expect(serial.workerCount).toBe(0);
+    expect(JSON.parse(readFileSync(join(directory, 'analysis-schedule.json'), 'utf8'))).toEqual(schedule);
+    expect(serial.batches.map(entry => JSON.parse(readFileSync(join(directory, entry.structurePath), 'utf8')))).toEqual(workerStructures);
+    writeFileSync(join(root, 'a.ts'), 'export function changed() { return 2; }\n');
+    await prepareStructure(root, { concurrency: 1 });
+    expect(JSON.parse(readFileSync(join(directory, 'structure-1.json'), 'utf8')).results[0].functions[0].name).toBe('changed');
+    rmSync(join(root, 'b.ts'));
+    await expect(prepareStructure(root, { concurrency: 1 })).rejects.toThrow('ENOENT');
+    await expect(prepareStructure(root, { concurrency: 2 })).rejects.toThrow('ENOENT');
   });
 
   it('materializes infrastructure and data subtypes from compact semantic annotations', async () => {
