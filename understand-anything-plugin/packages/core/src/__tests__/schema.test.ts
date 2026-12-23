@@ -66,7 +66,9 @@ describe("schema validation", () => {
       const original = structuredClone(input);
       const first = validateGraph(input);
       expect(first.success).toBe(true);
-      expect(first.data?.kind).toBe(kind);
+      expect(first.data).toEqual(original);
+      expect(first.issues).toEqual([]);
+      expect(first.errors).toBeUndefined();
       const second = validateGraph(JSON.parse(JSON.stringify(first.data)));
       expect(second.success).toBe(true);
       expect(second.data).toEqual(first.data);
@@ -94,14 +96,6 @@ describe("schema validation", () => {
       "nodes[1]", "layers[0].nodeIds[1]", "layers[0].containerLabels[0].nodeIds[0]", "tour[0].nodeIds[1]",
     ]);
     expect(validateGraph(result.data).issues).toEqual([]);
-  });
-
-  it("validates a correct knowledge graph", () => {
-    const result = validateGraph(validGraph);
-    expect(result.success).toBe(true);
-    expect(result.data).toBeDefined();
-    expect(result.data!.version).toBe("1.0.0");
-    expect(result.issues).toEqual([]);
   });
 
   it("rejects graph with missing required fields", () => {
@@ -135,157 +129,51 @@ describe("schema validation", () => {
     );
   });
 
-  it("auto-corrects weight >1 by clamping", () => {
+  it.each([[-0.1, 0], [1.5, 1]])("clamps weight %s to %s with a diagnostic", (weight, expected) => {
     const graph = structuredClone(validGraph);
-    graph.edges[0].weight = 1.5;
+    graph.edges[0].weight = weight;
 
     const result = validateGraph(graph);
     expect(result.success).toBe(true);
+    expect(result.data!.edges[0].weight).toBe(expected);
     expect(result.issues).toContainEqual(
-      expect.objectContaining({ level: "auto-corrected", category: "out-of-range" })
+      expect.objectContaining({ level: "auto-corrected", category: "out-of-range", path: "edges[0].weight" })
     );
   });
 
-  it("auto-corrects weight <0 by clamping", () => {
-    const graph = structuredClone(validGraph);
-    graph.edges[0].weight = -0.1;
-
+  it("normalizes code, domain, and infrastructure node aliases in one graph", () => {
+    const aliases = {
+      func: "function", fn: "function", method: "function",
+      interface: "class", struct: "class", pkg: "module",
+      container: "service", doc: "document", business_flow: "flow",
+      route: "endpoint", setting: "config", infra: "resource", migration: "table",
+    };
+    const graph = {
+      ...validGraph,
+      nodes: Object.keys(aliases).map((type, index) => ({ ...validGraph.nodes[0], id: `alias:${index}`, type })),
+      edges: [], layers: [], tour: [],
+    };
     const result = validateGraph(graph);
     expect(result.success).toBe(true);
-    expect(result.issues).toContainEqual(
-      expect.objectContaining({ level: "auto-corrected", category: "out-of-range" })
-    );
+    expect(result.data!.nodes.map(node => node.type)).toEqual(Object.values(aliases));
   });
 
-  it('normalizes "func" node type to "function"', () => {
-    const graph = structuredClone(validGraph);
-    (graph.nodes[0] as any).type = "func";
-
-    const result = validateGraph(graph);
-    expect(result.success).toBe(true);
-    expect(result.data!.nodes[0].type).toBe("function");
-  });
-
-  it('normalizes "fn" node type to "function"', () => {
-    const graph = structuredClone(validGraph);
-    (graph.nodes[0] as any).type = "fn";
-
-    const result = validateGraph(graph);
-    expect(result.success).toBe(true);
-    expect(result.data!.nodes[0].type).toBe("function");
-  });
-
-  it('normalizes "method" node type to "function"', () => {
-    const graph = structuredClone(validGraph);
-    (graph.nodes[0] as any).type = "method";
-
-    const result = validateGraph(graph);
-    expect(result.success).toBe(true);
-    expect(result.data!.nodes[0].type).toBe("function");
-  });
-
-  it('normalizes "interface" node type to "class"', () => {
-    const graph = structuredClone(validGraph);
-    (graph.nodes[0] as any).type = "interface";
-
-    const result = validateGraph(graph);
-    expect(result.success).toBe(true);
-    expect(result.data!.nodes[0].type).toBe("class");
-  });
-
-  it('normalizes "struct" node type to "class"', () => {
-    const graph = structuredClone(validGraph);
-    (graph.nodes[0] as any).type = "struct";
-
-    const result = validateGraph(graph);
-    expect(result.success).toBe(true);
-    expect(result.data!.nodes[0].type).toBe("class");
-  });
-
-  it("normalizes multiple aliased node types in one graph", () => {
-    const graph = structuredClone(validGraph);
-    (graph.nodes[0] as any).type = "func";
-    graph.nodes.push({
-      id: "node-2",
-      type: "file" as any,
-      name: "utils.ts",
-      filePath: "src/utils.ts",
-      lineRange: [1, 30],
-      summary: "Utility helpers",
-      tags: ["utils"],
-      complexity: "simple",
+  it("normalizes structural, behavioral, and infrastructure edge aliases in one graph", () => {
+    const aliases = {
+      extends: "inherits", invokes: "calls", relates_to: "related", uses: "depends_on",
+      describes: "documents", creates: "provisions", exposes: "serves",
+    };
+    const result = validateGraph({
+      ...validGraph,
+      edges: Object.keys(aliases).map(type => ({ ...validGraph.edges[0], type })),
     });
-    (graph.nodes[1] as any).type = "pkg";
-    graph.nodes.push({
-      id: "node-3",
-      type: "file" as any,
-      name: "MyClass.ts",
-      filePath: "src/MyClass.ts",
-      lineRange: [1, 80],
-      summary: "A class",
-      tags: ["class"],
-      complexity: "moderate",
-    });
-    (graph.nodes[2] as any).type = "struct";
-
-    const result = validateGraph(graph);
     expect(result.success).toBe(true);
-    expect(result.data!.nodes[0].type).toBe("function");
-    expect(result.data!.nodes[1].type).toBe("module");
-    expect(result.data!.nodes[2].type).toBe("class");
-  });
-
-  it('normalizes "extends" edge type to "inherits"', () => {
-    const graph = structuredClone(validGraph);
-    (graph.edges[0] as any).type = "extends";
-
-    const result = validateGraph(graph);
-    expect(result.success).toBe(true);
-    expect(result.data!.edges[0].type).toBe("inherits");
-  });
-
-  it('normalizes "invokes" edge type to "calls"', () => {
-    const graph = structuredClone(validGraph);
-    (graph.edges[0] as any).type = "invokes";
-
-    const result = validateGraph(graph);
-    expect(result.success).toBe(true);
-    expect(result.data!.edges[0].type).toBe("calls");
-  });
-
-  it('normalizes "relates_to" edge type to "related"', () => {
-    const graph = structuredClone(validGraph);
-    (graph.edges[0] as any).type = "relates_to";
-
-    const result = validateGraph(graph);
-    expect(result.success).toBe(true);
-    expect(result.data!.edges[0].type).toBe("related");
-  });
-
-  it('normalizes "uses" edge type to "depends_on"', () => {
-    const graph = structuredClone(validGraph);
-    (graph.edges[0] as any).type = "uses";
-
-    const result = validateGraph(graph);
-    expect(result.success).toBe(true);
-    expect(result.data!.edges[0].type).toBe("depends_on");
+    expect(result.data!.edges.map(edge => edge.type)).toEqual(Object.values(aliases));
   });
 
   it('drops "tests" edge type — direction-inverting alias is unsafe', () => {
     const graph = structuredClone(validGraph);
     (graph.edges[0] as any).type = "tests";
-
-    const result = validateGraph(graph);
-    expect(result.success).toBe(true);
-    expect(result.data!.edges.length).toBe(0);
-    expect(result.issues).toContainEqual(
-      expect.objectContaining({ level: "dropped" })
-    );
-  });
-
-  it("drops truly invalid edge types after normalization", () => {
-    const graph = structuredClone(validGraph);
-    (graph.edges[0] as any).type = "totally_bogus";
 
     const result = validateGraph(graph);
     expect(result.success).toBe(true);
@@ -397,17 +285,7 @@ describe("autoFixGraph", () => {
     );
   });
 
-  it("maps complexity aliases with issue", () => {
-    const graph = structuredClone(validGraph);
-    (graph.nodes[0] as any).complexity = "low";
-
-    const { data, issues } = autoFixGraph(graph as any);
-    expect((data as any).nodes[0].complexity).toBe("simple");
-    expect(issues.length).toBe(1);
-    expect(issues[0].level).toBe("auto-corrected");
-  });
-
-  it("maps all complexity aliases correctly", () => {
+  it("maps all complexity aliases with diagnostics", () => {
     const mapping: Record<string, string> = {
       low: "simple", easy: "simple",
       medium: "moderate", intermediate: "moderate",
@@ -416,8 +294,11 @@ describe("autoFixGraph", () => {
     for (const [alias, expected] of Object.entries(mapping)) {
       const graph = structuredClone(validGraph);
       (graph.nodes[0] as any).complexity = alias;
-      const { data } = autoFixGraph(graph as any);
+      const { data, issues } = autoFixGraph(graph as any);
       expect((data as any).nodes[0].complexity).toBe(expected);
+      expect(issues).toEqual([
+        expect.objectContaining({ level: "auto-corrected", category: "alias", path: "nodes[0].complexity" }),
+      ]);
     }
   });
 
@@ -646,13 +527,6 @@ describe("permissive validation", () => {
     expect(result.data!.tour[0].nodeIds).toEqual(["node-1"]);
   });
 
-  it("returns empty issues array for a perfect graph", () => {
-    const result = validateGraph(validGraph);
-    expect(result.success).toBe(true);
-    expect(result.issues).toEqual([]);
-    expect(result.errors).toBeUndefined();
-  });
-
   it("auto-corrects and loads graph that would have failed strict validation", () => {
     // Graph with many Tier 2 issues: missing complexity, weight as string, null filePath
     const messy = {
@@ -740,40 +614,6 @@ describe("Extended node/edge types", () => {
       const result = validateGraph(graph);
       expect(result.success).toBe(true);
       expect(result.data!.edges[0].type).toBe(type);
-    }
-  });
-
-  it("auto-fixes new node type aliases: container->service, doc->document, business_flow->flow, etc.", () => {
-    const aliases: Record<string, string> = {
-      container: "service",
-      doc: "document",
-      business_flow: "flow",
-      route: "endpoint",
-      setting: "config",
-      infra: "resource",
-      migration: "table",
-    };
-    for (const [alias, canonical] of Object.entries(aliases)) {
-      const graph = structuredClone(validGraph);
-      (graph.nodes[0] as any).type = alias;
-      const result = validateGraph(graph);
-      expect(result.success).toBe(true);
-      expect(result.data!.nodes[0].type).toBe(canonical);
-    }
-  });
-
-  it("auto-fixes new edge type aliases: describes->documents, creates->provisions, exposes->serves", () => {
-    const aliases: Record<string, string> = {
-      describes: "documents",
-      creates: "provisions",
-      exposes: "serves",
-    };
-    for (const [alias, canonical] of Object.entries(aliases)) {
-      const graph = structuredClone(validGraph);
-      (graph.edges[0] as any).type = alias;
-      const result = validateGraph(graph);
-      expect(result.success).toBe(true);
-      expect(result.data!.edges[0].type).toBe(canonical);
     }
   });
 

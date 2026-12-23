@@ -43,6 +43,14 @@ const domainGraph: KnowledgeGraph = {
       filePath: "src/validators/order.ts",
       lineRange: [10, 30],
     },
+    {
+      id: "domain:logistics",
+      type: "domain",
+      name: "Logistics",
+      summary: "Handles shipping",
+      tags: [],
+      complexity: "moderate",
+    },
   ],
   edges: [
     {
@@ -59,52 +67,25 @@ const domainGraph: KnowledgeGraph = {
       direction: "forward",
       weight: 0.1,
     },
-  ],
-  layers: [],
-  tour: [],
-};
-
-describe("domain graph types", () => {
-  it("validates a domain graph with domain/flow/step node types", () => {
-    const result = validateGraph(domainGraph);
-    expect(result.success).toBe(true);
-    expect(result.data).toBeDefined();
-    expect(result.data!.nodes).toHaveLength(3);
-    expect(result.data!.edges).toHaveLength(2);
-  });
-
-  it("validates contains_flow edge type", () => {
-    const result = validateGraph(domainGraph);
-    expect(result.success).toBe(true);
-    expect(result.data!.edges[0].type).toBe("contains_flow");
-  });
-
-  it("validates flow_step edge type", () => {
-    const result = validateGraph(domainGraph);
-    expect(result.success).toBe(true);
-    expect(result.data!.edges[1].type).toBe("flow_step");
-  });
-
-  it("validates cross_domain edge type", () => {
-    const graph = structuredClone(domainGraph);
-    graph.nodes.push({
-      id: "domain:logistics",
-      type: "domain",
-      name: "Logistics",
-      summary: "Handles shipping",
-      tags: [],
-      complexity: "moderate",
-    });
-    graph.edges.push({
+    {
       source: "domain:order-management",
       target: "domain:logistics",
       type: "cross_domain",
       direction: "forward",
       description: "Triggers on order confirmed",
       weight: 0.6,
-    });
-    const result = validateGraph(graph);
+    },
+  ],
+  layers: [],
+  tour: [],
+};
+
+describe("domain graph types", () => {
+  it("preserves domain nodes, metadata, and every domain edge type", () => {
+    const result = validateGraph(domainGraph);
     expect(result.success).toBe(true);
+    expect(result.data).toEqual(domainGraph);
+    expect(result.issues).toEqual([]);
   });
 
   it("normalizes domain type aliases", () => {
@@ -127,15 +108,5 @@ describe("domain graph types", () => {
     expect(result.success).toBe(true);
     expect(result.data!.edges[0].type).toBe("contains_flow");
     expect(result.data!.edges[1].type).toBe("flow_step");
-  });
-
-  it("preserves domainMeta on nodes through validation", () => {
-    const result = validateGraph(domainGraph);
-    expect(result.success).toBe(true);
-    const flowNode = result.data!.nodes.find((n) => n.id === "flow:create-order");
-    expect((flowNode as any).domainMeta).toEqual({
-      entryPoint: "POST /api/orders",
-      entryType: "http",
-    });
   });
 });
