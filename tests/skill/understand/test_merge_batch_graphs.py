@@ -4011,5 +4011,183 @@ class FileCategoryPrefixTests(unittest.TestCase):
             self.assertEqual(json.dumps(second, sort_keys=True), before)
 
 
+class TestMergeValidationSession(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory(prefix="ua-merge-validation-")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.intermediate = self.root / ".ua" / "intermediate"
+        self.intermediate.mkdir(parents=True)
+        self.batch_path = self.intermediate / "batch-1.json"
+        self.batch = {"nodes": [_file_node("a.ts")], "edges": []}
+        self.batch_path.write_text(json.dumps(self.batch), encoding="utf-8")
+        record_expected_batch(self.intermediate, self.batch_path.name, self.batch["nodes"])
+        self.graph_path = self.intermediate / "assembled-graph.json"
+        self.graph_path.write_text(json.dumps(self.batch), encoding="utf-8")
+        self.published = [self.root / ".ua" / name for name in ("knowledge-graph.json", "fingerprints.json", "meta.json")]
+        for path in self.published:
+            path.write_text('{"previous": true}', encoding="utf-8")
+
+    def assert_unpublished(self) -> None:
+        for path in self.published:
+            self.assertEqual(path.read_text(encoding="utf-8"), '{"previous": true}')
+
+    def test_rechecks_receipts_after_initial_validation_and_reaps_failure(self) -> None:
+        validator = mbg.MergeValidator(self.root, False)
+        with self.assertRaises(subprocess.CalledProcessError):
+            with validator:
+                validator.validate("batches")
+                self.batch["nodes"][0]["summary"] = "Changed after completion"
+                self.batch_path.write_text(json.dumps(self.batch), encoding="utf-8")
+                validator.validate("graph")
+        self.assertIsNotNone(validator.process.poll())
+        self.assertNotEqual(validator.process.returncode, 0)
+        self.assert_unpublished()
+
+    def test_validates_final_graph_and_reaps_failure(self) -> None:
+        validator = mbg.MergeValidator(self.root, False)
+        with self.assertRaises(subprocess.CalledProcessError):
+            with validator:
+                validator.validate("batches")
+                self.graph_path.write_text('{"nodes": [], "edges": []}', encoding="utf-8")
+                validator.validate("graph")
+        self.assertIsNotNone(validator.process.poll())
+        self.assertNotEqual(validator.process.returncode, 0)
+        self.assert_unpublished()
+
+    def capture_source_identity(self, skill_directory: Path = _MODULE_PATH.parent, incremental: bool = False) -> None:
+        source = self.root / "a.ts"
+        source.write_text("export const value = 1;\n", encoding="utf-8")
+        scan_url = (skill_directory / "scan-project.mjs").as_uri()
+        resume_url = (skill_directory / "analysis-resume.mjs").as_uri()
+        script = f"""
+import {{ readFileSync, rmSync, writeFileSync }} from 'node:fs';
+import {{ join }} from 'node:path';
+import {{ scanProject }} from {json.dumps(scan_url)};
+import {{ captureAnalysisIdentity }} from {json.dumps(resume_url)};
+const root = process.argv[1];
+const intermediate = join(root, '.ua', 'intermediate');
+const scan = scanProject(root, {{ excludeAnalysisData: true }});
+scan.importMap = Object.fromEntries(scan.files.map(file => [file.path, []]));
+writeFileSync(join(intermediate, 'scan-result.json'), JSON.stringify(scan));
+const runPath = join(intermediate, 'analysis-run.json');
+const run = JSON.parse(readFileSync(runPath, 'utf8'));
+const incremental = process.argv[2] === 'incremental';
+run.context = incremental ? {{ incrementalRunId: 'incremental-fixture' }} : {{}};
+const planPath = join(intermediate, 'incremental-plan.json');
+if (incremental) writeFileSync(planPath, JSON.stringify({{
+  action: 'PARTIAL_UPDATE', runId: 'incremental-fixture', batchRunId: run.runId,
+}}));
+else rmSync(planPath, {{ force: true }});
+run.inputIdentity = captureAnalysisIdentity(root, scan, {{}}, run.context);
+writeFileSync(runPath, JSON.stringify(run));
+"""
+        subprocess.run(["node", "--input-type=module", "--eval", script, str(self.root),
+                        "incremental" if incremental else "full"], check=True)
+
+    def test_rechecks_source_snapshot_between_validation_phases(self) -> None:
+        self.capture_source_identity()
+        validator = mbg.MergeValidator(self.root, False)
+        with self.assertRaises(subprocess.CalledProcessError):
+            with validator:
+                validator.validate("batches")
+                (self.root / "a.ts").write_text("export const value = 2;\n", encoding="utf-8")
+                validator.validate("graph")
+        self.assertIsNotNone(validator.process.poll())
+        self.assertNotEqual(validator.process.returncode, 0)
+        self.assert_unpublished()
+
+    def test_rechecks_installed_parser_identity_between_phases(self) -> None:
+        directory = tempfile.TemporaryDirectory(prefix="ua-validator-installation-")
+        self.addCleanup(directory.cleanup)
+        installation = Path(directory.name) / "plugin"
+        plugin = _REPO_ROOT / "understand-anything-plugin"
+        script = """
+import { cpSync, mkdirSync, readdirSync, realpathSync, statSync, symlinkSync } from 'node:fs';
+import { join } from 'node:path';
+const [plugin, installation] = process.argv.slice(1);
+for (const name of ['skills/understand', 'scripts', 'agents', 'hooks', 'packages/core/src', 'packages/core/dist', 'packages/core/scripts']) {
+  cpSync(join(plugin, name), join(installation, name), { recursive: true });
+}
+for (const name of ['package.json', 'packages/core/package.json', 'packages/core/tsconfig.json']) {
+  cpSync(join(plugin, name), join(installation, name));
+}
+symlinkSync(join(plugin, 'node_modules'), join(installation, 'node_modules'), 'junction');
+const dependencies = join(installation, 'packages/core/node_modules');
+mkdirSync(dependencies);
+for (const name of readdirSync(join(plugin, 'packages/core/node_modules'))) {
+  const source = realpathSync(join(plugin, 'packages/core/node_modules', name));
+  const target = join(dependencies, name);
+  if (['tree-sitter-typescript', 'ignore'].includes(name) || !statSync(source).isDirectory()) {
+    cpSync(source, target, { recursive: true });
+  } else symlinkSync(source, target, 'junction');
+}
+"""
+        subprocess.run(["node", "--input-type=module", "--eval", script, str(plugin), str(installation)], check=True)
+        dependencies = installation / "packages" / "core" / "node_modules"
+        targets = [dependencies / "tree-sitter-typescript" / "tree-sitter-typescript.wasm", dependencies / "ignore" / "package.json"]
+        skill_directory = installation / "skills" / "understand"
+        for incremental in (False, True):
+            for target in targets:
+                with self.subTest(incremental=incremental, target=target.name):
+                    self.capture_source_identity(skill_directory, incremental)
+                    original = target.read_bytes()
+                    with subprocess.Popen(
+                        ["node", str(skill_directory / "validate-merge.mjs"), str(self.root), "incremental" if incremental else "full"],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                    ) as process:
+                        process.stdin.write('{"phase":"batches"}\n')
+                        process.stdin.flush()
+                        self.assertEqual(json.loads(process.stdout.readline())["phase"], "batches")
+                        if target.suffix == ".wasm":
+                            target.write_bytes(original + b"\x00\x01\x00")
+                        else:
+                            metadata = json.loads(original)
+                            metadata["version"] = "changed-during-merge"
+                            target.write_text(json.dumps(metadata), encoding="utf-8")
+                        stdout, stderr = process.communicate('{"phase":"graph"}\n', timeout=30)
+                    target.write_bytes(original)
+                    self.assertNotEqual(process.returncode, 0, stdout)
+                    self.assertIn("Analysis inputs changed", stderr)
+                    self.assert_unpublished()
+
+    def test_invalid_protocol_reaps_validator(self) -> None:
+        validator = mbg.MergeValidator(self.root, False)
+        with self.assertRaises(subprocess.CalledProcessError):
+            with validator:
+                validator.validate("graph")
+        self.assertIsNotNone(validator.process.poll())
+        self.assertNotEqual(validator.process.returncode, 0)
+        self.assert_unpublished()
+
+    def test_malformed_protocol_exits_without_publishing(self) -> None:
+        validator = _MODULE_PATH.with_name("validate-merge.mjs")
+        result = subprocess.run(
+            ["node", str(validator), str(self.root), "full"],
+            input="{\n", capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SyntaxError", result.stderr)
+        self.assert_unpublished()
+
+    def test_caller_failure_closes_and_reaps_validator(self) -> None:
+        validator = mbg.MergeValidator(self.root, False)
+        with self.assertRaisesRegex(RuntimeError, "Merge interrupted"):
+            with validator:
+                validator.validate("batches")
+                raise RuntimeError("Merge interrupted")
+        self.assertIsNotNone(validator.process.poll())
+        self.assert_unpublished()
+
+    def test_omitted_graph_validation_fails_on_normal_context_exit(self) -> None:
+        validator = mbg.MergeValidator(self.root, False)
+        with self.assertRaises(subprocess.CalledProcessError):
+            with validator:
+                validator.validate("batches")
+        self.assertIsNotNone(validator.process.poll())
+        self.assertNotEqual(validator.process.returncode, 0)
+        self.assert_unpublished()
+
+
 if __name__ == "__main__":
     unittest.main()
