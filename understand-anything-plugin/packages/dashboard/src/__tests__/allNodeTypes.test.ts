@@ -34,23 +34,8 @@ const EXPECTED_NODE_TYPES = {
   page: true, screen: true, component: true, componentSet: true, instance: true, token: true,
 } satisfies Record<CoreNodeType, true>;
 
-const DESIGN_TYPES = ["page", "screen", "component", "componentSet", "instance", "token"] as const;
-
 describe("ALL_NODE_TYPES (filter / export default set)", () => {
-  it('includes all 6 design node types so kind:"design" graphs survive JSON export', () => {
-    for (const t of DESIGN_TYPES) {
-      expect(ALL_NODE_TYPES).toContain(t);
-    }
-  });
-
-  it("contains every core NodeType (regression guard)", () => {
-    for (const t of Object.keys(EXPECTED_NODE_TYPES)) {
-      expect(ALL_NODE_TYPES).toContain(t);
-    }
-  });
-
-  it("has no duplicates and no types beyond the core set", () => {
-    expect(new Set(ALL_NODE_TYPES).size).toBe(ALL_NODE_TYPES.length);
-    expect(ALL_NODE_TYPES.length).toBe(Object.keys(EXPECTED_NODE_TYPES).length);
+  it("contains every core NodeType exactly once, including design nodes", () => {
+    expect([...ALL_NODE_TYPES].sort()).toEqual(Object.keys(EXPECTED_NODE_TYPES).sort());
   });
 });

@@ -40,23 +40,11 @@ const EXPECTED_EDGE_TYPES = {
 } satisfies Record<CoreEdgeType, true>;
 
 describe("EDGE_CATEGORY_MAP (edge-category filter)", () => {
-  const mapped = Object.values(EDGE_CATEGORY_MAP).flat();
-
-  it("covers every core EdgeType (regression guard)", () => {
-    for (const t of Object.keys(EXPECTED_EDGE_TYPES)) {
-      expect(mapped).toContain(t);
-    }
-  });
-
-  it("maps each edge type to exactly one category", () => {
-    expect(new Set(mapped).size).toBe(mapped.length);
-    expect(mapped.length).toBe(Object.keys(EXPECTED_EDGE_TYPES).length);
+  it("maps every core EdgeType to exactly one category", () => {
+    expect(Object.values(EDGE_CATEGORY_MAP).flat().sort()).toEqual(Object.keys(EXPECTED_EDGE_TYPES).sort());
   });
 
   it("lists every map key in ALL_EDGE_CATEGORIES so the FilterPanel renders it", () => {
-    for (const category of Object.keys(EDGE_CATEGORY_MAP)) {
-      expect(ALL_EDGE_CATEGORIES).toContain(category);
-    }
-    expect(ALL_EDGE_CATEGORIES.length).toBe(Object.keys(EDGE_CATEGORY_MAP).length);
+    expect([...ALL_EDGE_CATEGORIES].sort()).toEqual(Object.keys(EDGE_CATEGORY_MAP).sort());
   });
 });
