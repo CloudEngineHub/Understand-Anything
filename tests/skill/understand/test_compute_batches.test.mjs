@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
+import { computeBatches } from '../../../understand-anything-plugin/skills/understand/compute-batches.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SCRIPT = resolve(__dirname, '../../../understand-anything-plugin/skills/understand/compute-batches.mjs');
@@ -104,16 +105,14 @@ describe('compute-batches.mjs — Louvain basic', () => {
     }
   });
 
-  it('produces deterministic output across runs', () => {
-    const r1 = runScript(projectRoot);
-    expect(r1.status).toBe(0);
+  it('produces deterministic output across runs', async () => {
+    await computeBatches(projectRoot);
     const json1 = readFileSync(
       join(projectRoot, '.understand-anything', 'intermediate', 'batches.json'),
       'utf-8',
     );
 
-    const r2 = runScript(projectRoot);
-    expect(r2.status).toBe(0);
+    await computeBatches(projectRoot);
     const json2 = readFileSync(
       join(projectRoot, '.understand-anything', 'intermediate', 'batches.json'),
       'utf-8',
@@ -282,7 +281,7 @@ describe('compute-batches.mjs — exports extraction', () => {
     if (root) rmSync(root, { recursive: true, force: true });
   });
 
-  it('populates exports for code files via tree-sitter', () => {
+  it('populates exports for code files via tree-sitter', async () => {
     root = mkdtempSync(join(tmpdir(), 'ua-cb-exp-'));
     mkdirSync(join(root, '.understand-anything', 'intermediate'), { recursive: true });
     mkdirSync(join(root, 'src'), { recursive: true });
@@ -308,10 +307,9 @@ describe('compute-batches.mjs — exports extraction', () => {
       join(root, '.understand-anything', 'intermediate', 'scan-result.json'),
       JSON.stringify(scan));
 
-    const result = runScript(root);
-    expect(result.status).toBe(0);
-
+    const result = await computeBatches(root);
     const batches = readBatches(root);
+    expect(batches).toEqual(result);
     expect(batches.exportsByPath).toBeDefined();
     expect(batches.exportsByPath['src/a.ts']).toEqual(
       expect.arrayContaining(['greet', 'Greeter']));
@@ -353,10 +351,9 @@ describe('compute-batches.mjs — non-code grouping', () => {
   let root;
   let batches;
 
-  beforeAll(() => {
+  beforeAll(async () => {
     root = setupProject('scan-result-non-code.json');
-    const result = runScript(root);
-    expect(result.status).toBe(0);
+    await computeBatches(root);
     batches = readBatches(root);
   });
 
@@ -430,7 +427,7 @@ describe('compute-batches.mjs — Group E MAX_E split', () => {
     if (root) rmSync(root, { recursive: true, force: true });
   });
 
-  it('splits 25 .md files under docs/ into [20, 5]', () => {
+  it('splits 25 .md files under docs/ into [20, 5]', async () => {
     root = mkdtempSync(join(tmpdir(), 'ua-cb-maxe-'));
     mkdirSync(join(root, '.understand-anything', 'intermediate'), { recursive: true });
 
@@ -451,9 +448,7 @@ describe('compute-batches.mjs — Group E MAX_E split', () => {
       join(root, '.understand-anything', 'intermediate', 'scan-result.json'),
       JSON.stringify(scan));
 
-    const result = runScript(root);
-    expect(result.status).toBe(0);
-
+    await computeBatches(root);
     const batches = readBatches(root);
     // All 25 docs/ files go through Group E with MAX_E = 20, split into [20, 5].
     const docsBatches = batches.batches.filter(b =>
@@ -469,10 +464,9 @@ describe('compute-batches.mjs — neighborMap + batchImportData', () => {
   let batchOf;  // path → batchIndex
   let projectRoot;
 
-  beforeAll(() => {
+  beforeAll(async () => {
     projectRoot = setupProject('scan-result-3-cliques.json');
-    const result = runScript(projectRoot);
-    expect(result.status).toBe(0);
+    await computeBatches(projectRoot);
     batches = readBatches(projectRoot);
     batchOf = new Map();
     for (const b of batches.batches) {
@@ -512,7 +506,7 @@ describe('compute-batches.mjs — neighborMap + batchImportData', () => {
     }
   });
 
-  it('neighborMap entries carry symbols when target has exports', () => {
+  it('neighborMap entries carry symbols when target has exports', async () => {
     const root = mkdtempSync(join(tmpdir(), 'ua-cb-nbr-'));
     mkdirSync(join(root, '.understand-anything', 'intermediate'), { recursive: true });
     mkdirSync(join(root, 'src', 'a'), { recursive: true });
@@ -560,8 +554,7 @@ describe('compute-batches.mjs — neighborMap + batchImportData', () => {
       join(root, '.understand-anything', 'intermediate', 'scan-result.json'),
       JSON.stringify(scan));
 
-    const result = runScript(root);
-    expect(result.status).toBe(0);
+    await computeBatches(root);
     const out = readBatches(root);
 
     // Expect 2 communities (cluster A and cluster B). Verify that some batch's
@@ -697,14 +690,13 @@ describe('compute-batches.mjs — merge-small', () => {
     expect(result.stderr).not.toMatch(/Warning: compute-batches: merged \d+ small batches/);
   });
 
-  it('preserves non-mergeable batches: Dockerfile cluster not pooled into misc', () => {
+  it('preserves non-mergeable batches: Dockerfile cluster not pooled into misc', async () => {
     // Dedicated fixture: 30 isolated TS singletons + 1 Dockerfile-only cluster.
     // Group A marks the Dockerfile batch mergeable=false; even though its size
     // (1) is below MIN_BATCH_SIZE=3, mergeSmallBatches must leave it intact.
     const altRoot = setupProject('scan-result-merge-respects-non-mergeable.json');
     try {
-      const result = runScript(altRoot);
-      expect(result.status).toBe(0);
+      await computeBatches(altRoot);
 
       const out = readBatches(altRoot);
       expect(out.totalFiles).toBe(31);
@@ -770,13 +762,9 @@ describe('compute-batches.mjs — --changed-files', () => {
     expect(loginBatch).toBeDefined();
   });
 
-  it('does not emit unchanged same-community files as analysis targets', () => {
+  it('does not emit unchanged same-community files as analysis targets', async () => {
     root = setupProject('scan-result-3-cliques.json');
-    const changedPath = join(root, 'changed.txt');
-    writeFileSync(changedPath, 'src/auth/login.ts\n');
-
-    const result = runScript(root, [`--changed-files=${changedPath}`]);
-    expect(result.status).toBe(0);
+    await computeBatches(root, { changedFiles: new Set(['src/auth/login.ts']) });
 
     const out = readBatches(root);
     expect(out.totalBatches).toBe(1);
@@ -828,7 +816,7 @@ describe('compute-batches.mjs — --changed-files', () => {
     },
   );
 
-  it('emits only changed files inside retained batches while preserving unchanged neighbor context', () => {
+  it('emits only changed files inside retained batches while preserving unchanged neighbor context', async () => {
     root = mkdtempSync(join(tmpdir(), 'ua-cb-changed-nbr-'));
     mkdirSync(join(root, '.understand-anything', 'intermediate'), { recursive: true });
     mkdirSync(join(root, 'src', 'a'), { recursive: true });
@@ -874,11 +862,7 @@ describe('compute-batches.mjs — --changed-files', () => {
       join(root, '.understand-anything', 'intermediate', 'scan-result.json'),
       JSON.stringify(scan));
 
-    const changedPath = join(root, 'changed.txt');
-    writeFileSync(changedPath, 'src/b/entry.ts\n');
-
-    const result = runScript(root, [`--changed-files=${changedPath}`]);
-    expect(result.status).toBe(0);
+    await computeBatches(root, { changedFiles: new Set(['src/b/entry.ts']) });
 
     const out = readBatches(root);
     expect(out.totalBatches).toBe(1);
@@ -912,10 +896,9 @@ describe('compute-batches.mjs — data-dir resolution (.ua vs legacy)', () => {
     if (root) rmSync(root, { recursive: true, force: true });
   });
 
-  it('fresh project reads scan-result from .ua/ and writes batches.json there', () => {
+  it('fresh project reads scan-result from .ua/ and writes batches.json there', async () => {
     root = setupProjectInDir('scan-result-3-cliques.json', '.ua');
-    const result = runScript(root);
-    expect(result.status).toBe(0);
+    await computeBatches(root);
 
     // Output landed in .ua/, and the legacy dir was never created.
     expect(existsSync(join(root, '.ua', 'intermediate', 'batches.json'))).toBe(true);
@@ -928,24 +911,22 @@ describe('compute-batches.mjs — data-dir resolution (.ua vs legacy)', () => {
     expect(batches.batches.length).toBe(3);
   });
 
-  it('legacy project keeps using .understand-anything/ (no migration)', () => {
+  it('legacy project keeps using .understand-anything/ (no migration)', async () => {
     // Legacy-compat regression: an existing .understand-anything/ dir wins for
     // both read and write even though .ua/ is the new default.
     root = setupProjectInDir('scan-result-3-cliques.json', '.understand-anything');
-    const result = runScript(root);
-    expect(result.status).toBe(0);
+    await computeBatches(root);
 
     expect(existsSync(join(root, '.understand-anything', 'intermediate', 'batches.json'))).toBe(true);
     expect(existsSync(join(root, '.ua'))).toBe(false);
   });
 
-  it('legacy dir wins when both .understand-anything/ and .ua/ exist', () => {
+  it('legacy dir wins when both .understand-anything/ and .ua/ exist', async () => {
     root = setupProjectInDir('scan-result-3-cliques.json', '.understand-anything');
     // A stray empty .ua/ must not divert reads/writes away from the legacy dir.
     mkdirSync(join(root, '.ua', 'intermediate'), { recursive: true });
 
-    const result = runScript(root);
-    expect(result.status).toBe(0);
+    await computeBatches(root);
 
     expect(existsSync(join(root, '.understand-anything', 'intermediate', 'batches.json'))).toBe(true);
     expect(existsSync(join(root, '.ua', 'intermediate', 'batches.json'))).toBe(false);

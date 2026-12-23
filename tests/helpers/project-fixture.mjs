@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach } from 'vitest';
 
-export function createProjectFixture(prefix, build) {
+function createFixtureStorage(prefix) {
   const templates = new Map();
   const templateRoots = [];
   const roots = [];
@@ -15,18 +15,42 @@ export function createProjectFixture(prefix, build) {
     for (const root of templateRoots) rmSync(root, { recursive: true, force: true });
   });
 
-  return (input) => {
-    const key = JSON.stringify(input);
-    if (!templates.has(key)) {
+  return {
+    templates,
+    createTemplateRoot() {
       const root = mkdtempSync(join(tmpdir(), `${prefix}template-`));
       templateRoots.push(root);
-      const metadata = build(root, input);
-      templates.set(key, { root, metadata });
+      return root;
+    },
+    copy(template) {
+      const root = mkdtempSync(join(tmpdir(), prefix));
+      roots.push(root);
+      cpSync(template.root, root, { recursive: true });
+      return { ...structuredClone(template.metadata), root };
+    },
+  };
+}
+
+export function createProjectFixture(prefix, build) {
+  const storage = createFixtureStorage(prefix);
+  return (input) => {
+    const key = JSON.stringify(input);
+    if (!storage.templates.has(key)) {
+      const root = storage.createTemplateRoot();
+      storage.templates.set(key, { root, metadata: build(root, input) });
     }
-    const template = templates.get(key);
-    const root = mkdtempSync(join(tmpdir(), prefix));
-    roots.push(root);
-    cpSync(template.root, root, { recursive: true });
-    return { ...structuredClone(template.metadata), root };
+    return storage.copy(storage.templates.get(key));
+  };
+}
+
+export function createAsyncProjectFixture(prefix, build) {
+  const storage = createFixtureStorage(prefix);
+  return async (input) => {
+    const key = JSON.stringify(input);
+    if (!storage.templates.has(key)) {
+      const root = storage.createTemplateRoot();
+      storage.templates.set(key, build(root, input).then(metadata => ({ root, metadata })));
+    }
+    return storage.copy(await storage.templates.get(key));
   };
 }
