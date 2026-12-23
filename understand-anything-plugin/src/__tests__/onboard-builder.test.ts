@@ -31,57 +31,37 @@ const sampleGraph: KnowledgeGraph = {
 };
 
 describe("onboard-builder", () => {
-  it("includes project overview section", () => {
+  it("builds a guide with project context, architecture, concepts, tour, hotspots, and files", () => {
     const guide = buildOnboardingGuide(sampleGraph);
     expect(guide).toContain("# test-project");
     expect(guide).toContain("A test REST API");
-  });
-
-  it("lists languages and frameworks", () => {
-    const guide = buildOnboardingGuide(sampleGraph);
     expect(guide).toContain("typescript");
     expect(guide).toContain("express");
-  });
-
-  it("includes architecture layers section", () => {
-    const guide = buildOnboardingGuide(sampleGraph);
     expect(guide).toContain("## Architecture");
     expect(guide).toContain("API Layer");
     expect(guide).toContain("Service Layer");
-  });
-
-  it("includes key concepts section", () => {
-    const guide = buildOnboardingGuide(sampleGraph);
     expect(guide).toContain("## Key Concepts");
     expect(guide).toContain("Auth Flow");
-  });
-
-  it("includes getting started / tour section", () => {
-    const guide = buildOnboardingGuide(sampleGraph);
     expect(guide).toContain("## Getting Started");
     expect(guide).toContain("Start Here");
-  });
-
-  it("includes complexity hotspots", () => {
-    const guide = buildOnboardingGuide(sampleGraph);
     expect(guide).toContain("## Complexity Hotspots");
     expect(guide).toContain("service.ts");
-  });
-
-  it("includes file map section", () => {
-    const guide = buildOnboardingGuide(sampleGraph);
     expect(guide).toContain("## File Map");
   });
 
-  it("handles graph with no layers gracefully", () => {
+  it("omits architecture when layers are absent while retaining the tour", () => {
     const noLayers = { ...sampleGraph, layers: [] };
     const guide = buildOnboardingGuide(noLayers);
     expect(guide).toContain("# test-project");
+    expect(guide).not.toContain("## Architecture");
+    expect(guide).toContain("## Getting Started");
   });
 
-  it("handles graph with no tour gracefully", () => {
+  it("omits getting started when the tour is absent while retaining architecture", () => {
     const noTour = { ...sampleGraph, tour: [] };
     const guide = buildOnboardingGuide(noTour);
     expect(guide).toContain("# test-project");
+    expect(guide).not.toContain("## Getting Started");
+    expect(guide).toContain("## Architecture");
   });
 });

@@ -31,25 +31,13 @@ const sampleGraph: KnowledgeGraph = {
 
 describe("explain-builder", () => {
   describe("buildExplainContext", () => {
-    it("finds the file node by path", () => {
+    it("resolves a file with its children, connections, and layer", () => {
       const ctx = buildExplainContext(sampleGraph, "src/auth.ts");
       expect(ctx.targetNode?.id).toBe("file:src/auth.ts");
-    });
-
-    it("includes child nodes (functions/classes in the file)", () => {
-      const ctx = buildExplainContext(sampleGraph, "src/auth.ts");
       expect(ctx.childNodes.map((n) => n.name)).toContain("login");
       expect(ctx.childNodes.map((n) => n.name)).toContain("verify");
-    });
-
-    it("includes connected nodes", () => {
-      const ctx = buildExplainContext(sampleGraph, "src/auth.ts");
       const allIds = ctx.connectedNodes.map((n) => n.id);
       expect(allIds).toContain("file:src/db.ts");
-    });
-
-    it("includes the layer", () => {
-      const ctx = buildExplainContext(sampleGraph, "src/auth.ts");
       expect(ctx.layer?.name).toBe("Auth Layer");
     });
 
