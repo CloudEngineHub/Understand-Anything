@@ -1,4 +1,4 @@
-import { join } from 'node:path';
+import { join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createVitest } from 'vitest/node';
@@ -82,7 +82,7 @@ describe('integration test scheduling', () => {
       expect(sequencer.cost(file)).toBeGreaterThan(0);
       if (index > 0) expect(sequencer.cost(file)).toBeLessThanOrEqual(sequencer.cost(sorted[index - 1]));
     }
-    const current = specifications.find(file => file.moduleId === fileURLToPath(import.meta.url));
+    const current = specifications.find(file => normalize(file.moduleId) === normalize(fileURLToPath(import.meta.url)));
     expect(current).toBeDefined();
     expect(sequencer.cost(current)).toBe(1);
   });
