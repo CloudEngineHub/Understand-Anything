@@ -10,6 +10,7 @@ let directory;
 let installedPlugin;
 let coreRoot;
 let script;
+let viewerBuild;
 
 function run(path, args = []) {
   return spawnSync(process.execPath, [path, ...args], { encoding: 'utf8', cwd: directory });
@@ -26,11 +27,22 @@ beforeAll(() => {
   cpSync(join(pluginRoot, 'scripts'), join(installedPlugin, 'scripts'), { recursive: true });
   symlinkSync(join(pluginRoot, 'packages/core/node_modules'), join(coreRoot, 'node_modules'), 'junction');
   script = join(installedPlugin, 'scripts/check-core-build.mjs');
+  viewerBuild = join(installedPlugin, 'packages/viewer/build.mjs');
+  mkdirSync(dirname(viewerBuild), { recursive: true });
+  cpSync(join(pluginRoot, 'packages/viewer/build.mjs'), viewerBuild);
 });
 
 afterAll(() => rmSync(directory, { recursive: true, force: true }));
 
 describe.sequential('compiled core preflight', () => {
+  it.each(['--unknown', 'unexpected'])('rejects viewer build argument %s before building', argument => {
+    const result = run(viewerBuild, [argument]);
+    expect(result.status).not.toBe(0);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain(argument);
+    expect(existsSync(join(installedPlugin, 'packages/dashboard/dist'))).toBe(false);
+  });
+
   it('loads the installed core without a workspace package alias or another compilation', () => {
     expect(existsSync(join(installedPlugin, 'node_modules/@understand-anything/core'))).toBe(false);
     const outputPath = join(coreRoot, 'dist/index.js');
@@ -52,6 +64,10 @@ describe.sequential('compiled core preflight', () => {
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain('build stamp or compiled entry point is missing');
     expect(result.stderr).toContain(`corepack pnpm --dir ${JSON.stringify(coreRoot)} build`);
+    const viewer = run(viewerBuild, ['--reuse-core']);
+    expect(viewer.status).not.toBe(0);
+    expect(viewer.stderr).toContain('build stamp or compiled entry point is missing');
+    expect(existsSync(join(installedPlugin, 'packages/dashboard/dist'))).toBe(false);
     writeFileSync(path, stamp);
   });
 
@@ -65,6 +81,10 @@ describe.sequential('compiled core preflight', () => {
     const stale = run(script);
     expect(stale.status).not.toBe(0);
     expect(stale.stderr).toContain('sources have changed since compilation');
+    const viewerStale = run(viewerBuild, ['--reuse-core']);
+    expect(viewerStale.status).not.toBe(0);
+    expect(viewerStale.stderr).toContain('sources have changed since compilation');
+    expect(existsSync(join(installedPlugin, 'packages/dashboard/dist'))).toBe(false);
     const build = run(join(coreRoot, 'scripts/build.mjs'));
     expect(build.stderr).toBe('');
     expect(build.status, build.stdout).toBe(0);
@@ -75,6 +95,10 @@ describe.sequential('compiled core preflight', () => {
     const mixed = run(script);
     expect(mixed.status).not.toBe(0);
     expect(mixed.stderr).toContain('compiled output does not match its build');
+    const viewerMixed = run(viewerBuild, ['--reuse-core']);
+    expect(viewerMixed.status).not.toBe(0);
+    expect(viewerMixed.stderr).toContain('compiled output does not match its build');
+    expect(existsSync(join(installedPlugin, 'packages/dashboard/dist'))).toBe(false);
     writeFileSync(compiled, currentOutput);
     expect(run(script).status).toBe(0);
   }, 60000);

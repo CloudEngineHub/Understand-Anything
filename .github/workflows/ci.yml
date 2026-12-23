@@ -24,7 +24,6 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        shard: [1, 2, 3, checks]
     runs-on: ${{ matrix.os }}
     env:
       PYTHONDONTWRITEBYTECODE: '1'
@@ -52,41 +51,33 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Lint
-        if: matrix.shard == 'checks' && runner.os == 'Linux'
+        if: runner.os == 'Linux'
         run: pnpm lint
 
       - name: Build skill
         run: pnpm --filter @understand-anything/skill build
 
       - name: Build viewer
-        if: matrix.shard == 'checks'
-        run: pnpm --filter understand-anything-viewer build
+        run: pnpm --filter understand-anything-viewer build --reuse-core
 
       - name: Test core
-        if: matrix.shard == 'checks'
         run: pnpm --filter @understand-anything/core test
 
-      - name: Test skill
-        if: matrix.shard != 'checks'
+      - name: Test skill, dashboard, and viewer
         timeout-minutes: 10
-        run: pnpm test --exclude 'tests/skill/viewer/**' --shard=${{ matrix.shard }}/3 --reporter=default --reporter=json --outputFile=.private/validation/skill-results.json
-
-      - name: Test viewer
-        if: matrix.shard == 'checks'
-        run: pnpm test tests/skill/viewer
+        run: pnpm test --reporter=default --reporter=json --outputFile=.private/validation/skill-results.json
 
       - name: Upload test timings
         if: ${{ !cancelled() && hashFiles('.private/validation/skill-results.json') != '' }}
         uses: actions/upload-artifact@v7
         with:
-          name: skill-test-results-${{ matrix.os }}-${{ matrix.shard }}
+          name: skill-test-results-${{ matrix.os }}
           path: .private/validation/skill-results.json
           include-hidden-files: true
           retention-days: 7
           if-no-files-found: error
 
       - name: Test dashboard navigation in Chrome
-        if: matrix.shard == 'checks'
         timeout-minutes: 10
         env:
           PLAYWRIGHT_BROWSER_CHANNEL: chrome
@@ -96,5 +87,4 @@ jobs:
         run: pnpm --filter @understand-anything/dashboard test:navigation
 
       - name: Test Python skill helpers
-        if: matrix.shard == 'checks'
         run: python -m unittest tests.skill.understand.test_merge_batch_graphs tests.skill.understand.test_merge_subdomain_graphs tests.skill.understand.test_csharp_namespace_graph tests.skill.knowledge.test_parse_knowledge_base -v

@@ -96,17 +96,17 @@ have independent files, Git indexes, and metadata. Only preparation before the
 operation under test is reusable; checkpoints, input identities, mutations,
 publication, and failure recovery execute in each scenario's own project.
 
-`tests/integration-sequencer.mjs` assigns test files to the least-loaded shard,
-starting with the most expensive modules, and runs expensive modules first within
-each shard. Its weights come from the slower of the Ubuntu and Windows suite
-durations in [CI run 51040802865](https://github.com/KnowifyLab/Understand-Anything/actions/runs/51040802865),
-rounded up to five seconds for suites taking at least ten seconds. Split suites
-use the summed durations of their original test cases. Unlisted files
-have weight one. Repository-relative paths break ties, so input discovery order,
-checkout location, and local Vitest caches cannot change shard membership. When
-splitting or substantially changing a slow suite, refresh its weights from the
-uploaded JSON reports. Weights affect scheduling only; every discovered file
-runs exactly once across the shards.
+Behavioral scenarios call the same exported operations as the CLI: incremental
+preparation, batching, structure extraction, materialization, completion, and
+publication. These operations read and write each scenario's real project files.
+CLI tests separately cover arguments, output, exit status, process isolation,
+and failures. Single-concurrency structure preparation executes in process;
+parallel preparation uses a Worker pool. Both modes produce the same persisted
+structures and schedule.
+Each Python batch merge uses one Node validation process for both validation
+phases. The process rechecks current inputs and receipts before assembly and
+validates the completed graph afterward. Failed validation stops the merge;
+the caller closes and waits for the validation process on success or failure.
 
 The scanner CLI and source-snapshot validation call the same `scanProject` function;
 in-process verification rescans the current filesystem on every call.
@@ -128,13 +128,12 @@ fixture cleanup. Both synchronous wrappers use this path, including when a test
 expects the command to reject its input. These tests retain real Git repositories, parsers,
 subprocesses, durable writes, and publication assertions.
 
-CI partitions root tests into three disjoint Vitest shards on each platform.
-Viewer tests run in the concurrent `checks` job alongside core tests,
-browser validation, and Python tests. The Ubuntu checks job also runs lint.
-Only the checks jobs build the viewer; the
-three skill shards do not need its frontend bundle. Each root
-test step has 10 minutes and each job has 20 minutes. CI saves the JSON test
-results as `skill-test-results-<platform>-<shard>` artifacts for seven days.
+CI runs one job on Ubuntu and one on Windows, without test shards. Each job
+builds skill and viewer, runs core tests, runs the complete root suite once
+(including viewer tests), and runs browser navigation and Python tests. Ubuntu
+also runs lint. Each root test step has 10 minutes and each job has 20 minutes.
+CI saves the JSON test results as `skill-test-results-<platform>` artifacts for
+seven days.
 Each job uses Node's
 [module compile cache](https://nodejs.org/download/release/v22.23.3/docs/api/module.html#module-compile-cache)
 under `.private/validation/compile-cache` within that job. This cache stores
@@ -149,6 +148,9 @@ same Node version, worker count, and compile-cache state, recording Vitest JSON
 reports and Actions job timings separately. A local test speedup does not
 establish an end-to-end CI speedup.
 The dependency installation runs the root `prepare` script to build core once.
+CI builds viewer with `--reuse-core`, which verifies the existing core source and
+output fingerprints before building the dashboard. Missing or stale core output
+fails immediately. The default viewer build also builds core.
 Browser validation uses Playwright's `chrome` channel and the real Google Chrome
 installation supplied by the GitHub Ubuntu and Windows runner images. It records
 the browser version and runs all navigation assertions without a browser download.

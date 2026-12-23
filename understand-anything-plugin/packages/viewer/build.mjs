@@ -11,6 +11,10 @@ import { execSync } from "node:child_process";
 import { cpSync, rmSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { verifyCoreBuild } from "../../scripts/lib/core-build.mjs";
+
+const { values } = parseArgs({ options: { "reuse-core": { type: "boolean" } } });
 
 const here = dirname(fileURLToPath(import.meta.url));
 const dashboardDist = join(here, "..", "dashboard", "dist");
@@ -18,7 +22,8 @@ const coreStaleness = join(here, "..", "core", "dist", "staleness.js");
 const viewerDist = join(here, "dist");
 const viewerServerDist = join(here, "bin", "dist");
 
-execSync("pnpm --filter @understand-anything/core build", { stdio: "inherit", cwd: here });
+if (values["reuse-core"]) verifyCoreBuild(join(here, "..", "core"));
+else execSync("pnpm --filter @understand-anything/core build", { stdio: "inherit", cwd: here });
 execSync("pnpm --filter @understand-anything/dashboard build", { stdio: "inherit", cwd: here });
 
 if (!existsSync(dashboardDist)) {
