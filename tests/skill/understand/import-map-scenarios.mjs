@@ -6,6 +6,7 @@ import { join, dirname, resolve, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { extractImportMap } from '../../../understand-anything-plugin/skills/understand/extract-import-map.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SCRIPT = resolve(__dirname, '../../../understand-anything-plugin/skills/understand/extract-import-map.mjs');
@@ -56,13 +57,23 @@ function runScript(projectRoot, input, extraNodeArgs = [], env = process.env) {
   };
 }
 
+async function runExtraction(projectRoot, input) {
+  const outputPath = join(projectRoot, 'ua-eim-output.json');
+  const output = await extractImportMap(input, outputPath);
+  const outputText = readFileSync(outputPath, 'utf-8');
+  expect(JSON.parse(outputText)).toEqual(output);
+  expect(output.scriptCompleted).toBe(true);
+  expect(output.failures).toEqual([]);
+  return { output, outputText };
+}
+
 export const namespaceTests = () => describe('extract-import-map.mjs — bounded C# namespace metadata', () => {
   let projectRoot;
   afterEach(() => { if (projectRoot) rmSync(projectRoot, { recursive: true, force: true }); });
   const inventory = source => Object.keys(source).map(path => ({ path, language: path.endsWith('.cs') ? 'csharp' : 'xml', fileCategory: path.endsWith('.cs') ? 'code' : 'config' }));
   const namespaceId = (project, namespace) => `module:csharp-namespace:${project}:${namespace}`;
 
-  it('keeps ordinary, global and alias namespace imports separate from concrete types', () => {
+  it('keeps ordinary, global and alias namespace imports separate from concrete types', async () => {
     const source = {
       'App/App.csproj': '<Project><ItemGroup><ProjectReference Include="../Lib/Lib.csproj"/></ItemGroup></Project>',
       'Lib/Lib.csproj': '<Project/>',
@@ -73,8 +84,7 @@ export const namespaceTests = () => describe('extract-import-map.mjs — bounded
       'Lib/Model.cs': 'namespace Example.Models { public class Model {} }',
     };
     projectRoot = setupTree(source);
-    const result = runScript(projectRoot, { projectRoot, files: inventory(source) });
-    expect(result.status, result.stderr).toBe(0);
+    const result = await runExtraction(projectRoot, { projectRoot, files: inventory(source) });
     const services = namespaceId('Lib/Lib.csproj', 'Example.Services');
     const models = namespaceId('Lib/Lib.csproj', 'Example.Models');
     expect(result.output.namespaceImportMap['App/Consumer.cs']).toEqual([models, services]);
@@ -86,7 +96,7 @@ export const namespaceTests = () => describe('extract-import-map.mjs — bounded
     expect(result.output.importMap['App/Global.cs']).toEqual([]);
   });
 
-  it('keeps same-named namespaces project-qualified across reference cycles without arbitrary type edges', () => {
+  it('keeps same-named namespaces project-qualified across reference cycles without arbitrary type edges', async () => {
     const source = {
       'App/App.csproj': '<Project><ItemGroup><ProjectReference Include="../First/First.csproj"/><ProjectReference Include="../Second/Second.csproj"/></ItemGroup></Project>',
       'First/First.csproj': '<Project><ItemGroup><ProjectReference Include="../Shared/Shared.csproj"/></ItemGroup></Project>',
@@ -100,8 +110,7 @@ export const namespaceTests = () => describe('extract-import-map.mjs — bounded
       'Outside/Model.cs': 'namespace Shared; public class Duplicate {}',
     };
     projectRoot = setupTree(source);
-    const result = runScript(projectRoot, { projectRoot, files: inventory(source), analysisPaths: ['App/Consumer.cs'] });
-    expect(result.status, result.stderr).toBe(0);
+    const result = await runExtraction(projectRoot, { projectRoot, files: inventory(source), analysisPaths: ['App/Consumer.cs'] });
     expect(result.output.importMap['App/Consumer.cs']).toEqual([]);
     expect(result.output.namespaceImportMap['App/Consumer.cs']).toEqual([
       namespaceId('First/First.csproj', 'Shared'), namespaceId('Second/Second.csproj', 'Shared'), namespaceId('Shared/Shared.csproj', 'Shared'),
@@ -110,7 +119,7 @@ export const namespaceTests = () => describe('extract-import-map.mjs — bounded
     expect(Object.keys(result.output.namespaceImportMap).sort()).toEqual(Object.keys(source).sort());
   });
 
-  it('preserves namespace scope and excludes references not used for compilation', () => {
+  it('preserves namespace scope and excludes references not used for compilation', async () => {
     const source = {
       'App/App.csproj': '<Project><ItemGroup><ProjectReference Include="../Hidden/Hidden.csproj"><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference></ItemGroup></Project>',
       'Hidden/Hidden.csproj': '<Project/>',
@@ -120,15 +129,14 @@ export const namespaceTests = () => describe('extract-import-map.mjs — bounded
       'Hidden/Secret.cs': 'namespace Secret; class Hidden {}',
     };
     projectRoot = setupTree(source);
-    const result = runScript(projectRoot, { projectRoot, files: inventory(source) });
-    expect(result.status, result.stderr).toBe(0);
+    const result = await runExtraction(projectRoot, { projectRoot, files: inventory(source) });
     expect(result.output.namespaceImportMap['App/Consumer.cs']).toEqual([
       namespaceId('App/App.csproj', 'Outer.Target'), namespaceId('App/App.csproj', 'Target'),
     ]);
     expect(result.output.namespaceImportMap['App/Global.cs']).toEqual([]);
   });
 
-  it('represents implicit projects and multiple projects sharing a directory without selecting one', () => {
+  it('represents implicit projects and multiple projects sharing a directory without selecting one', async () => {
     const source = {
       'Root.cs': 'using Example; class Root {}',
       'Namespace.cs': 'namespace Example { namespace Empty {} }',
@@ -138,26 +146,23 @@ export const namespaceTests = () => describe('extract-import-map.mjs — bounded
       'Shared/Consumer.cs': 'using Example; class Consumer {}',
     };
     projectRoot = setupTree(source);
-    const result = runScript(projectRoot, { projectRoot, files: inventory(source) });
-    expect(result.status, result.stderr).toBe(0);
+    const result = await runExtraction(projectRoot, { projectRoot, files: inventory(source) });
     expect(result.output.namespaceImportMap['Root.cs']).toEqual([namespaceId('', 'Example')]);
     expect(result.output.namespaceImportMap['Shared/Consumer.cs']).toEqual([
       namespaceId('Shared/First.csproj', 'Example'), namespaceId('Shared/Second.csproj', 'Example'),
     ]);
   });
 
-  it('keeps namespace dependencies bounded and returns complete metadata for an empty analysis selection', () => {
+  it('keeps namespace dependencies bounded and returns complete metadata for an empty analysis selection', async () => {
     const source = { 'App.csproj': '<Project/>', 'Consumer.cs': 'using Example.Services; class Consumer {}' };
     for (let index = 0; index < 40; index++) source[`Services/Service${index}.cs`] = `namespace Example.Services; public class Service${index} {}`;
     projectRoot = setupTree(source);
     const input = { projectRoot, files: inventory(source) };
-    const result = runScript(projectRoot, input);
-    expect(result.status, result.stderr).toBe(0);
+    const result = await runExtraction(projectRoot, input);
     expect(result.output.importMap['Consumer.cs']).toEqual([]);
     expect(result.output.namespaceImportMap['Consumer.cs']).toEqual([namespaceId('App.csproj', 'Example.Services')]);
     expect(result.output.csharpNamespaces[namespaceId('App.csproj', 'Example.Services')].declaringFiles).toHaveLength(40);
-    const empty = runScript(projectRoot, { ...input, analysisPaths: [] });
-    expect(empty.status, empty.stderr).toBe(0);
+    const empty = await runExtraction(projectRoot, { ...input, analysisPaths: [] });
     expect(empty.output.importMap).toEqual({});
     expect(empty.output.namespaceImportMap).toEqual(result.output.namespaceImportMap);
     expect(empty.output.csharpNamespaces).toEqual(result.output.csharpNamespaces);
@@ -167,9 +172,17 @@ export const namespaceTests = () => describe('extract-import-map.mjs — bounded
 export const rubyAutoloadTests = () => describe('extract-import-map.mjs — Rails and Zeitwerk', () => {
   let projectRoot;
   afterEach(() => { if (projectRoot) rmSync(projectRoot, { recursive: true, force: true }); });
-  const scan = (source, analysisPaths) => {
+  const fixtureInput = (source, analysisPaths) => {
     projectRoot = setupTree(source);
-    return runScript(projectRoot, { projectRoot, files: Object.keys(source).map(path => ({ path, language: 'ruby', fileCategory: 'code' })), ...(analysisPaths ? { analysisPaths } : {}) });
+    return { projectRoot, files: Object.keys(source).map(path => ({ path, language: 'ruby', fileCategory: 'code' })), ...(analysisPaths ? { analysisPaths } : {}) };
+  };
+  const scan = (source, analysisPaths) => {
+    const input = fixtureInput(source, analysisPaths);
+    return runScript(projectRoot, input);
+  };
+  const extractTree = (source, analysisPaths) => {
+    const input = fixtureInput(source, analysisPaths);
+    return runExtraction(projectRoot, input);
   };
 
   it('resolves lexical constants, concerns, associations, custom load paths and acronyms', () => {
@@ -215,31 +228,29 @@ export const rubyAutoloadTests = () => describe('extract-import-map.mjs — Rail
     expect(result.stderr).toContain('ambiguous Ruby constant User');
   });
 
-  it('uses static Zeitwerk roots without executing project configuration or string contents', () => {
-    const result = scan({
+  it('uses static Zeitwerk roots without executing project configuration or string contents', async () => {
+    const result = await extractTree({
       'loader.rb': `require 'zeitwerk'; loader = Zeitwerk::Loader.new; loader.push_dir("src", namespace: Acme); raise "MUST NOT EXECUTE"`,
       'src/widget.rb': 'module Acme; class Widget; end; end',
       'client.rb': `require_relative 'support'; text = "require_relative 'phantom'"; Acme::Widget.new;`,
       'support.rb': 'module Support; end',
       'phantom.rb': 'module Phantom; end',
     }, ['client.rb']);
-    expect(result.status, result.stderr).toBe(0);
     expect(result.output.importMap).toEqual({ 'client.rb': ['src/widget.rb', 'support.rb'] });
   });
 
-  it('resolves explicit Kernel require calls without accepting arbitrary receivers or dynamic paths', () => {
-    const result = scan({
+  it('resolves explicit Kernel require calls without accepting arbitrary receivers or dynamic paths', async () => {
+    const result = await extractTree({
       'client.rb': `Kernel.require_relative 'support'; ::Kernel.require 'shared/logger'; loader.require_relative 'phantom'; Kernel.require PATH; Kernel.require "#{path}"; Kernel.require :phantom; text = "Kernel.require_relative 'phantom'"`,
       'support.rb': 'module Support; end',
       'lib/shared/logger.rb': 'module Shared; module Logger; end; end',
       'phantom.rb': 'module Phantom; end',
       'PATH.rb': 'module Ignored; end',
     }, ['client.rb']);
-    expect(result.status, result.stderr).toBe(0);
     expect(result.output.importMap).toEqual({ 'client.rb': ['lib/shared/logger.rb', 'support.rb'] });
   });
 
-  it.each([false, true])('keeps Zeitwerk inflections attached to their loader roots (reverse=%s)', reverse => {
+  it.each([false, true])('keeps Zeitwerk inflections attached to their loader roots (reverse=%s)', async reverse => {
     const source = {
       'loader.rb': `first = Zeitwerk::Loader.new
 first.push_dir('first', namespace: A)
@@ -251,8 +262,7 @@ second.inflector.inflect({ 'api' => 'Api' })`,
       'second/api.rb': 'module B; class Api; end; end',
       'client.rb': 'A::API.new; B::Api.new',
     };
-    const result = scan(reverse ? Object.fromEntries(Object.entries(source).reverse()) : source, ['client.rb']);
-    expect(result.status, result.stderr).toBe(0);
+    const result = await extractTree(reverse ? Object.fromEntries(Object.entries(source).reverse()) : source, ['client.rb']);
     expect(result.output.importMap).toEqual({ 'client.rb': ['first/api.rb', 'second/api.rb'] });
   });
 
@@ -274,8 +284,8 @@ second.inflector.inflect({ 'api' => 'Api' })`,
     expect(result.stderr).toContain('Dynamic loader inflector');
   });
 
-  it('resolves loader aliases and keeps Rails inflections separate from independent Zeitwerk loaders', () => {
-    const result = scan({
+  it('resolves loader aliases and keeps Rails inflections separate from independent Zeitwerk loaders', async () => {
+    const result = await extractTree({
       'loader.rb': `loader = Zeitwerk::Loader.new; loader.push_dir('custom', namespace: Custom); configured = loader; configured.inflector.inflect('api' => 'Api')`,
       'config/initializers/inflections.rb': `ActiveSupport::Inflector.inflections(:en) { |inflect| inflect.acronym 'API' }; Rails.autoloaders.main.inflector.inflect('rest' => 'REST')`,
       'config/application.rb': `config.autoload_once_paths << Rails.root.join('once'); Rails.autoloaders.once.inflector.inflect('rpc' => 'RPC')`,
@@ -285,7 +295,6 @@ second.inflector.inflect({ 'api' => 'Api' })`,
       'once/rpc.rb': 'class RPC; end',
       'client.rb': 'Custom::Api.new; API.new; REST.new; RPC.new',
     }, ['client.rb']);
-    expect(result.status, result.stderr).toBe(0);
     expect(result.output.importMap).toEqual({ 'client.rb': ['app/services/api.rb', 'app/services/rest.rb', 'custom/api.rb', 'once/rpc.rb'] });
   });
 
@@ -314,13 +323,12 @@ second.inflector.inflect({ 'api' => 'Api' })`,
     expect(result.stderr).toContain('Dynamic autoload path');
   });
 
-  it('invalidates a missing constant lookup when a declaration changes', () => {
+  it('invalidates a missing constant lookup when a declaration changes', async () => {
     const source = { 'app/models/client.rb': 'class Client; def run; Target.call; end; end', 'app/services/target.rb': 'class Wrong; end' };
-    const initial = scan(source, ['app/models/client.rb']);
+    const initial = await extractTree(source, ['app/models/client.rb']);
     expect(initial.output.importMap['app/models/client.rb']).toEqual([]);
     writeFileSync(join(projectRoot, 'app/services/target.rb'), 'class Target; end');
-    const result = runScript(projectRoot, { projectRoot, files: Object.keys(source).map(path => ({ path, language: 'ruby', fileCategory: 'code' })), analysisPaths: ['app/models/client.rb'] });
-    expect(result.status, result.stderr).toBe(0);
+    const result = await runExtraction(projectRoot, { projectRoot, files: Object.keys(source).map(path => ({ path, language: 'ruby', fileCategory: 'code' })), analysisPaths: ['app/models/client.rb'] });
     expect(result.output.importMap['app/models/client.rb']).toEqual(['app/services/target.rb']);
   });
 });
@@ -358,7 +366,7 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
     expect(repeated.output).toEqual(result.output);
   });
 
-  it.each([false, true])('retains referenced directory aliases for JavaScript without allowJs (reverse=%s)', reverse => {
+  it.each([false, true])('retains referenced directory aliases for JavaScript without allowJs (reverse=%s)', async reverse => {
     const source = {
       'tsconfig.json': JSON.stringify({ files: [], references: [{ path: './web/tsconfig.json' }] }),
       'web/tsconfig.json': JSON.stringify({ compilerOptions: { paths: { '@/*': ['./src/*'] } } }),
@@ -368,14 +376,13 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
     };
     projectRoot = setupTree(source);
     const files = Object.keys(source).map(path => ({ path, language: path.endsWith('.json') ? 'json' : 'javascript', fileCategory: path.endsWith('.json') ? 'config' : 'code' }));
-    const result = runScript(projectRoot, { projectRoot, files: reverse ? files.reverse() : files });
-    expect(result.status, result.stderr).toBe(0);
+    const result = await runExtraction(projectRoot, { projectRoot, files: reverse ? files.reverse() : files });
     expect(result.output.failures).toEqual([]);
     expect(result.output.importMap['web/main.js']).toEqual(['web/src/helper.js']);
     expect(result.output.importMap['outside.js']).toEqual([]);
   });
 
-  it.each([false, true])('resolves referenced project ownership, cycles and inherited aliases (reverse=%s)', reverse => {
+  it.each([false, true])('resolves referenced project ownership, cycles and inherited aliases (reverse=%s)', async reverse => {
     const source = {
       'tsconfig.json': JSON.stringify({ files: [], references: [{ path: './configs/app.json' }, { path: './tools' }] }),
       'configs/base.json': JSON.stringify({ compilerOptions: { paths: { '@/*': ['../src/*'] } } }),
@@ -393,8 +400,7 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
     };
     projectRoot = setupTree(source);
     const files = Object.keys(source).map(path => ({ path, language: path.endsWith('.json') ? 'json' : 'typescript', fileCategory: path.endsWith('.json') ? 'config' : 'code' }));
-    const result = runScript(projectRoot, { projectRoot, files: reverse ? files.reverse() : files });
-    expect(result.status, result.stderr).toBe(0);
+    const result = await runExtraction(projectRoot, { projectRoot, files: reverse ? files.reverse() : files });
     expect(result.output.failures).toEqual([]);
     expect(result.output.importMap['src/index.ts']).toEqual(['shared/index.ts', 'src/helper.ts']);
     expect(result.output.importMap['src/excluded/index.ts']).toEqual(['src/helper.ts']);
@@ -403,7 +409,7 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
     expect(result.output.importMap['outside.ts']).toEqual([]);
   });
 
-  it('retains dependencies from every owning referenced project and invalidates changed ownership', () => {
+  it('retains dependencies from every owning referenced project and invalidates changed ownership', async () => {
     const source = {
       'tsconfig.json': '{ "files": [], "references": [{ "path": "./browser.json" }, { "path": "./server.json" }] }',
       'browser.json': JSON.stringify({ files: ['src/index.ts'], compilerOptions: { paths: { platform: ['./browser.ts'] } } }),
@@ -414,12 +420,10 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
     };
     projectRoot = setupTree(source);
     const input = { projectRoot, files: Object.keys(source).map(path => ({ path, language: path.endsWith('.json') ? 'json' : 'typescript', fileCategory: path.endsWith('.json') ? 'config' : 'code' })), analysisPaths: ['src/index.ts'] };
-    const result = runScript(projectRoot, input);
-    expect(result.status, result.stderr).toBe(0);
+    const result = await runExtraction(projectRoot, input);
     expect(result.output.importMap['src/index.ts']).toEqual(['browser.ts', 'server.ts']);
     writeFileSync(join(projectRoot, 'server.json'), JSON.stringify({ files: [], compilerOptions: { paths: { platform: ['./server.ts'] } } }));
-    const updated = runScript(projectRoot, input);
-    expect(updated.status, updated.stderr).toBe(0);
+    const updated = await runExtraction(projectRoot, input);
     expect(updated.output.importMap['src/index.ts']).toEqual(['browser.ts']);
   });
 
@@ -431,43 +435,40 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
     expect(result.output).toBeNull();
   });
 
-  it.each(['export { value } from', 'export * from', 'export * as api from', 'import { value } from'])('decodes escaped module paths in %s', statement => {
+  it.each(['export { value } from', 'export * from', 'export * as api from', 'import { value } from'])('decodes escaped module paths in %s', async statement => {
     const source = {
       'client.ts': `${statement} './\\u0068\\u{0065}lper.js';`,
       'helper.js': 'export const value = 42;',
     };
     projectRoot = setupTree(source);
-    const result = runScript(projectRoot, { projectRoot, files: Object.keys(source).map(path => ({ path, language: 'typescript', fileCategory: 'code' })) });
-    expect(result.status, result.stderr).toBe(0);
+    const result = await runExtraction(projectRoot, { projectRoot, files: Object.keys(source).map(path => ({ path, language: 'typescript', fileCategory: 'code' })) });
     expect(result.output.failures).toEqual([]);
     expect(result.output.importMap['client.ts']).toEqual(['helper.js']);
   });
 
-  it.each(['import', 'require'])('decodes Unicode code point escapes in literal %s calls', callee => {
+  it.each(['import', 'require'])('decodes Unicode code point escapes in literal %s calls', async callee => {
     const source = {
       'client.ts': `${callee}('./\\u{0068}elper.cjs');`,
       'helper.cjs': 'module.exports = 42;',
     };
     projectRoot = setupTree(source);
-    const result = runScript(projectRoot, { projectRoot, files: Object.keys(source).map(path => ({ path, language: 'typescript', fileCategory: 'code' })) });
-    expect(result.status, result.stderr).toBe(0);
+    const result = await runExtraction(projectRoot, { projectRoot, files: Object.keys(source).map(path => ({ path, language: 'typescript', fileCategory: 'code' })) });
     expect(result.output.failures).toEqual([]);
     expect(result.output.importMap['client.ts']).toEqual(['helper.cjs']);
   });
 
-  it.each(['import helper', 'export import helper'])('resolves %s = require()', declaration => {
+  it.each(['import helper', 'export import helper'])('resolves %s = require()', async declaration => {
     const source = {
       'client.cts': `${declaration} = require('./\\u0068elper.cjs');`,
       'helper.cjs': 'module.exports = 42;',
     };
     projectRoot = setupTree(source);
-    const result = runScript(projectRoot, { projectRoot, files: Object.keys(source).map(path => ({ path, language: 'typescript', fileCategory: 'code' })) });
-    expect(result.status, result.stderr).toBe(0);
+    const result = await runExtraction(projectRoot, { projectRoot, files: Object.keys(source).map(path => ({ path, language: 'typescript', fileCategory: 'code' })) });
     expect(result.output.failures).toEqual([]);
     expect(result.output.importMap['client.cts']).toEqual(['helper.cjs']);
   });
 
-  it.each([false, true])('selects tsconfig before parsing a superseded jsconfig (reverse=%s)', (reverse) => {
+  it.each([false, true])('selects tsconfig before parsing a superseded jsconfig (reverse=%s)', async (reverse) => {
     const source = {
       'tsconfig.json': JSON.stringify({ compilerOptions: { paths: { '@/*': ['./src/*'] } } }),
       'jsconfig.json': '{ invalid',
@@ -476,8 +477,7 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
     };
     projectRoot = setupTree(source);
     const files = Object.keys(source).map(path => ({ path, language: path.endsWith('.json') ? 'json' : 'javascript', fileCategory: path.endsWith('.json') ? 'config' : 'code' }));
-    const result = runScript(projectRoot, { projectRoot, files: reverse ? files.reverse() : files });
-    expect(result.status, result.stderr).toBe(0);
+    const result = await runExtraction(projectRoot, { projectRoot, files: reverse ? files.reverse() : files });
     expect(result.output.importMap['src/index.js']).toEqual(['src/helper.js']);
   });
 
@@ -490,7 +490,7 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
     }
   });
 
-  it('resolves PHP includes in nested expressions without treating dynamic paths as imports', () => {
+  it('resolves PHP includes in nested expressions without treating dynamic paths as imports', async () => {
     const sources = {
       'public/index.php': `<?php\nrequire_once (__DIR__ . '/../bootstrap.php');\nfunction load() { if (true) { $loaded = include __DIR__ . '/lib/util.php'; } }\ninclude $path;\ninclude "lib/$path.php";\ninclude __DIR__ . '/index.php';`,
       'bootstrap.php': '<?php function boot() {}',
@@ -498,12 +498,11 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
       'public/lib/$path.php': '<?php function wrong() {}',
     };
     projectRoot = setupTree(sources);
-    const result = runScript(projectRoot, { projectRoot, files: Object.keys(sources).map(path => ({ path, language: 'php', fileCategory: 'code' })) });
-    expect(result.status, result.stderr).toBe(0);
+    const result = await runExtraction(projectRoot, { projectRoot, files: Object.keys(sources).map(path => ({ path, language: 'php', fileCategory: 'code' })) });
     expect(result.output.importMap['public/index.php']).toEqual(['bootstrap.php', 'public/lib/util.php']);
   });
 
-  it('resolves Vue script blocks and external scripts through the registered language', () => {
+  it('resolves Vue script blocks and external scripts through the registered language', async () => {
     const sources = {
       'src/App.vue': `<template><div>hello</div></template>\n<!-- <script>import './fake';</script> -->\n<script lang="ts">\nimport './normal';\n</script>\n<script setup lang="ts">\nimport Child from './Child.vue';\nimport './setup';\n</script>`,
       'src/Child.vue': '<script src="./external.ts"></script><template><div/></template>',
@@ -513,31 +512,29 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
       'src/fake.ts': 'export {};',
     };
     projectRoot = setupTree(sources);
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: Object.keys(sources).map(path => ({ path, language: path.endsWith('.vue') ? 'vue' : 'typescript', fileCategory: 'code' })),
     });
-    expect(result.status, result.stderr).toBe(0);
     expect(result.output.importMap['src/App.vue']).toEqual(['src/Child.vue', 'src/normal.ts', 'src/setup.ts']);
     expect(result.output.importMap['src/Child.vue']).toEqual(['src/external.ts']);
   });
 
-  it.each(['export const value = 1', 'export const value = 1 // module scope'])('resolves independent same-line Vue script imports after %s', moduleSource => {
+  it.each(['export const value = 1', 'export const value = 1 // module scope'])('resolves independent same-line Vue script imports after %s', async moduleSource => {
     const sources = {
       'src/Compact.vue': `<script>${moduleSource}</script><script setup>import { helper } from './helper'; helper();</script><template><div/></template>`,
       'src/helper.ts': 'export function helper() {}',
     };
     projectRoot = setupTree(sources);
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: Object.keys(sources).map(path => ({ path, language: path.endsWith('.vue') ? 'vue' : 'typescript', fileCategory: 'code' })),
     });
-    expect(result.status, result.stderr).toBe(0);
     expect(result.output.failures).toEqual([]);
     expect(result.output.importMap['src/Compact.vue']).toEqual(['src/helper.ts']);
   });
 
-  it('resolves typescript relative imports with extension probes', () => {
+  it('resolves typescript relative imports with extension probes', async () => {
     projectRoot = setupTree({
       'src/index.ts': `import { foo } from './utils';\nimport cfg from './config';\nfoo(cfg);\n`,
       'src/utils.ts': `export function foo(x: unknown) { return x; }\n`,
@@ -545,7 +542,7 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
       'README.md': '# project\n',
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/index.ts', language: 'typescript', fileCategory: 'code' },
@@ -555,7 +552,6 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.scriptCompleted).toBe(true);
     expect(result.output.importMap['src/index.ts']).toEqual([
       'src/config.ts',
@@ -571,14 +567,14 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
     expect(result.output.stats.csharp).toBeUndefined();
   });
 
-  it('uses the full inventory for resolution while emitting only analysisPaths', () => {
+  it('uses the full inventory for resolution while emitting only analysisPaths', async () => {
     projectRoot = setupTree({
       'src/changed.ts': `import { stable } from './stable';\nexport const changed = stable;\n`,
       'src/stable.ts': `export const stable = 1;\n`,
       'src/untouched.ts': `import './stable';\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/changed.ts', language: 'typescript', fileCategory: 'code' },
@@ -588,7 +584,6 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
       analysisPaths: [process.platform === 'win32' ? 'src\\changed.ts' : 'src/changed.ts'],
     });
 
-    expect(result.status, result.stderr).toBe(0);
     expect(result.output.importMap).toEqual({
       'src/changed.ts': ['src/stable.ts'],
     });
@@ -616,12 +611,12 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
     expect(result.stderr).toContain('analysisPaths entry is not present in files');
   });
 
-  it('supports an empty analysisPaths list without emitting full-scan entries', () => {
+  it('supports an empty analysisPaths list without emitting full-scan entries', async () => {
     projectRoot = setupTree({
       'src/index.ts': 'export const value = 1;\n',
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/index.ts', language: 'typescript', fileCategory: 'code' },
@@ -629,19 +624,18 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
       analysisPaths: [],
     });
 
-    expect(result.status, result.stderr).toBe(0);
     expect(result.output.importMap).toEqual({});
     expect(result.output.stats.filesScanned).toBe(0);
   });
 
   it.skipIf(process.platform === 'win32')(
     'preserves literal backslashes in POSIX filenames',
-    () => {
+    async () => {
       projectRoot = setupTree({
         'src/foo\\bar.js': 'module.exports = 1;\n',
       });
 
-      const result = runScript(projectRoot, {
+      const result = await runExtraction(projectRoot, {
         projectRoot,
         files: [
           { path: 'src/foo\\bar.js', language: 'javascript', fileCategory: 'code' },
@@ -649,14 +643,13 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
         analysisPaths: ['src/foo\\bar.js'],
       });
 
-      expect(result.status, result.stderr).toBe(0);
       expect(result.output.importMap).toEqual({ 'src/foo\\bar.js': [] });
     },
   );
 
   it.skipIf(process.platform === 'win32')(
     'accepts Windows-looking paths as project-relative POSIX filenames',
-    () => {
+    async () => {
       projectRoot = setupTree({
         'C:/drive-slash.js': 'module.exports = 1;\n',
         'C:\\drive-backslash.js': 'module.exports = 2;\n',
@@ -668,7 +661,7 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
         'C:\\drive-backslash.js',
         '\\root-backslash.js',
       ];
-      const result = runScript(projectRoot, {
+      const result = await runExtraction(projectRoot, {
         projectRoot,
         files: paths.map(path => ({
           path,
@@ -678,7 +671,6 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
         analysisPaths: paths,
       });
 
-      expect(result.status, result.stderr).toBe(0);
       expect(result.output.importMap).toEqual(Object.fromEntries(
         paths.map(path => [path, []]),
       ));
@@ -743,7 +735,7 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
     expect(swedishLocale.outputText).toBe(cLocale.outputText);
   });
 
-  it('resolves tsconfig paths aliases', () => {
+  it('resolves tsconfig paths aliases', async () => {
     projectRoot = setupTree({
       'tsconfig.json': JSON.stringify({
         compilerOptions: {
@@ -759,7 +751,7 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
       'src/lib/math.ts': `export const add = (a: number, b: number) => a + b;\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'tsconfig.json', language: 'json', fileCategory: 'config' },
@@ -769,20 +761,19 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/index.ts']).toEqual([
       'src/lib/math.ts',
       'src/utils/greet.ts',
     ]);
   });
 
-  it('resolves /index.ts barrel imports', () => {
+  it('resolves /index.ts barrel imports', async () => {
     projectRoot = setupTree({
       'src/index.ts': `import { thing } from './stuff';\n`,
       'src/stuff/index.ts': `export const thing = 1;\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/index.ts', language: 'typescript', fileCategory: 'code' },
@@ -790,17 +781,16 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/index.ts']).toEqual(['src/stuff/index.ts']);
   });
 
-  it('drops external package imports', () => {
+  it('drops external package imports', async () => {
     projectRoot = setupTree({
       'src/index.ts': `import express from 'express';\nimport { z } from 'zod';\nimport { foo } from './local';\n`,
       'src/local.ts': `export const foo = 1;\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/index.ts', language: 'typescript', fileCategory: 'code' },
@@ -808,19 +798,18 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
       ],
     });
 
-    expect(result.status).toBe(0);
     // Only the local import survives; express/zod are external.
     expect(result.output.importMap['src/index.ts']).toEqual(['src/local.ts']);
   });
 
-  it('resolves javascript require() calls', () => {
+  it('resolves javascript require() calls', async () => {
     projectRoot = setupTree({
       'src/index.js': `const cfg = require('./config');\nconst utils = require('../shared/utils');\n`,
       'src/config.js': `module.exports = { x: 1 };\n`,
       'shared/utils.js': `module.exports = { y: 2 };\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/index.js', language: 'javascript', fileCategory: 'code' },
@@ -829,14 +818,13 @@ export const typescriptTests = () => describe('extract-import-map.mjs — TypeSc
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/index.js']).toEqual([
       'shared/utils.js',
       'src/config.js',
     ]);
   });
 
-  it.each(['js', 'ts', 'cjs', 'mjs', 'cts', 'mts'])('resolves executable literals without scanning string contents in %s', extension => {
+  it.each(['js', 'ts', 'cjs', 'mjs', 'cts', 'mts'])('resolves executable literals without scanning string contents in %s', async extension => {
     const importer = `src/main.${extension}`;
     const sources = {
       [importer]: String.raw`const url = "https://example.com"; require('./real');
@@ -855,15 +843,14 @@ import('./' + name);`,
       'src/fake.ts': 'export {};',
     };
     projectRoot = setupTree(sources);
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: Object.keys(sources).map(path => ({ path, language: /\.(?:c|m)?js$/.test(path) ? 'javascript' : 'typescript', fileCategory: 'code' })),
     });
-    expect(result.status, result.stderr).toBe(0);
     expect(result.output.importMap[importer]).toEqual(['src/lazy.ts', 'src/other.ts', 'src/real.ts']);
   });
 
-  it('resolves dynamic import() calls in value and type positions', () => {
+  it('resolves dynamic import() calls in value and type positions', async () => {
     projectRoot = setupTree({
       'src/main.ts': [
         "import { local } from './local';",
@@ -879,7 +866,7 @@ import('./' + name);`,
       'src/query.ts': 'export type Query = {};',
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         'src/main.ts',
@@ -894,7 +881,6 @@ import('./' + name);`,
       })),
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/main.ts']).toEqual([
       'src/lazy.ts',
       'src/local.ts',
@@ -903,7 +889,7 @@ import('./' + name);`,
     ]);
   });
 
-  it('ignores import() text inside strings and template literals', () => {
+  it('ignores import() text inside strings and template literals', async () => {
     projectRoot = setupTree({
       'src/main.ts': [
         'export const example = "import(\'./lazy\')";',
@@ -915,7 +901,7 @@ import('./' + name);`,
       'src/lazy.ts': 'export default 1;',
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: ['src/main.ts', 'src/interp.ts', 'src/lazy.ts'].map(path => ({
         path,
@@ -924,12 +910,11 @@ import('./' + name);`,
       })),
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/main.ts']).toEqual([]);
     expect(result.output.importMap['src/interp.ts']).toEqual(['src/lazy.ts']);
   });
 
-  it('resolves per-package tsconfig paths in a monorepo without cross-package leakage', () => {
+  it('resolves per-package tsconfig paths in a monorepo without cross-package leakage', async () => {
     // Two pnpm-workspace packages, each carrying its own tsconfig with its
     // own `paths`. The resolver MUST dispatch per-importer to the nearest
     // tsconfig — and aliases from one package must NOT resolve files in
@@ -956,7 +941,7 @@ import('./' + name);`,
       'packages/bar/src/y.ts': `export const y = 2;\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'packages/foo/tsconfig.json', language: 'json', fileCategory: 'config' },
@@ -968,7 +953,6 @@ import('./' + name);`,
       ],
     });
 
-    expect(result.status).toBe(0);
     // foo/x sees its own @foo/y -> foo/src/y.ts only.
     expect(result.output.importMap['packages/foo/src/x.ts']).toEqual([
       'packages/foo/src/y.ts',
@@ -990,7 +974,7 @@ import('./' + name);`,
   // import edge. Three originally broken cases plus one regression guard
   // for the already working `["*"]` form.
 
-  it('resolves tsconfig paths with leading "./" target and no baseUrl (#214)', () => {
+  it('resolves tsconfig paths with leading "./" target and no baseUrl (#214)', async () => {
     projectRoot = setupTree({
       'tsconfig.json': JSON.stringify({
         compilerOptions: {
@@ -1001,7 +985,7 @@ import('./' + name);`,
       'lib/thing.ts': `export const x = 1;\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'tsconfig.json', language: 'json', fileCategory: 'config' },
@@ -1010,11 +994,10 @@ import('./' + name);`,
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/app.ts']).toContain('lib/thing.ts');
   });
 
-  it('resolves tsconfig paths with leading "./" target and baseUrl "." (#214)', () => {
+  it('resolves tsconfig paths with leading "./" target and baseUrl "." (#214)', async () => {
     projectRoot = setupTree({
       'tsconfig.json': JSON.stringify({
         compilerOptions: {
@@ -1026,7 +1009,7 @@ import('./' + name);`,
       'lib/thing.ts': `export const x = 1;\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'tsconfig.json', language: 'json', fileCategory: 'config' },
@@ -1035,11 +1018,10 @@ import('./' + name);`,
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/app.ts']).toContain('lib/thing.ts');
   });
 
-  it('resolves tsconfig paths with leading "./" target and baseUrl "src" (#214)', () => {
+  it('resolves tsconfig paths with leading "./" target and baseUrl "src" (#214)', async () => {
     projectRoot = setupTree({
       'tsconfig.json': JSON.stringify({
         compilerOptions: {
@@ -1051,7 +1033,7 @@ import('./' + name);`,
       'src/thing.ts': `export const x = 1;\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'tsconfig.json', language: 'json', fileCategory: 'config' },
@@ -1060,11 +1042,10 @@ import('./' + name);`,
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/app.ts']).toContain('src/thing.ts');
   });
 
-  it('keeps resolving tsconfig paths with bare "*" target (#214 regression guard)', () => {
+  it('keeps resolving tsconfig paths with bare "*" target (#214 regression guard)', async () => {
     projectRoot = setupTree({
       'tsconfig.json': JSON.stringify({
         compilerOptions: {
@@ -1075,7 +1056,7 @@ import('./' + name);`,
       'lib/thing.ts': `export const x = 1;\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'tsconfig.json', language: 'json', fileCategory: 'config' },
@@ -1084,11 +1065,10 @@ import('./' + name);`,
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/app.ts']).toContain('lib/thing.ts');
   });
 
-  it('resolves re-export sources of barrel files', () => {
+  it('resolves re-export sources of barrel files', async () => {
     projectRoot = setupTree({
       'src/index.ts':
         `export * from './2024.01.01.init.migration';\n` +
@@ -1099,7 +1079,7 @@ import('./' + name);`,
       'src/greet.ts': `export const greet = () => 'hi';\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/index.ts', language: 'typescript', fileCategory: 'code' },
@@ -1109,7 +1089,6 @@ import('./' + name);`,
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/index.ts']).toEqual([
       'src/2024.01.01.init.migration.ts',
       'src/greet.ts',
@@ -1117,7 +1096,7 @@ import('./' + name);`,
     ]);
   });
 
-  it('applies paths inherited through tsconfig extends (Nx-style base config)', () => {
+  it('applies paths inherited through tsconfig extends (Nx-style base config)', async () => {
     // Nx keeps every alias in a root tsconfig.base.json; package tsconfigs
     // only `extends` it. Inherited targets anchor at the base config's dir.
     projectRoot = setupTree({
@@ -1134,7 +1113,7 @@ import('./' + name);`,
       'libs/ui/src/lib/button/index.ts': `export const Button = 1;\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'tsconfig.base.json', language: 'json', fileCategory: 'config' },
@@ -1144,13 +1123,12 @@ import('./' + name);`,
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['apps/web/src/page.tsx']).toEqual([
       'libs/ui/src/lib/button/index.ts',
     ]);
   });
 
-  it('lets a child tsconfig replace inherited paths and honours an inherited baseUrl', () => {
+  it('lets a child tsconfig replace inherited paths and honours an inherited baseUrl', async () => {
     projectRoot = setupTree({
       'tsconfig.base.json': JSON.stringify({
         compilerOptions: { baseUrl: 'src', paths: { '@old/*': ['old/*'] } },
@@ -1164,7 +1142,7 @@ import('./' + name);`,
       'src/old/b.ts': `export const b = 2;\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'tsconfig.json', language: 'json', fileCategory: 'config' },
@@ -1174,13 +1152,12 @@ import('./' + name);`,
       ],
     });
 
-    expect(result.status).toBe(0);
     // Child `paths` replace the base's wholesale; targets resolve against the
     // base's `baseUrl` ("src", anchored at the base config's directory).
     expect(result.output.importMap['src/app.ts']).toEqual(['src/new/a.ts']);
   });
 
-  it('resolves inherited aliases from a base config above the scanned package', () => {
+  it('resolves inherited aliases from a base config above the scanned package', async () => {
     // Scanning one package of a monorepo: the alias base lives outside the
     // project root but its targets point back into the package.
     const repoRoot = setupTree({
@@ -1201,7 +1178,7 @@ import('./' + name);`,
     projectRoot = repoRoot;
     const packageRoot = join(repoRoot, 'packages/ui');
 
-    const result = runScript(packageRoot, {
+    const result = await runExtraction(packageRoot, {
       projectRoot: packageRoot,
       files: [
         { path: 'tsconfig.json', language: 'json', fileCategory: 'config' },
@@ -1210,12 +1187,11 @@ import('./' + name);`,
       ],
     });
 
-    expect(result.status).toBe(0);
     // The sibling package is outside the project root and stays external.
     expect(result.output.importMap['src/app.ts']).toEqual(['src/x.ts']);
   });
 
-  it('resolves package and array extends with declaration-relative aliases', () => {
+  it('resolves package and array extends with declaration-relative aliases', async () => {
     const sources = {
       'node_modules/@shared/config/package.json': JSON.stringify({ name: '@shared/config', tsconfig: 'base.json' }),
       'node_modules/@shared/config/base.json': JSON.stringify({ compilerOptions: { paths: { '@pkg/*': ['../../../shared/*'] } } }),
@@ -1230,16 +1206,14 @@ import('./' + name);`,
     };
     projectRoot = setupTree(sources);
     const input = { projectRoot, files: Object.keys(sources).filter(path => !path.startsWith('node_modules/')).map(path => ({ path, language: path.endsWith('.ts') ? 'typescript' : 'json', fileCategory: path.endsWith('.ts') ? 'code' : 'config' })) };
-    const result = runScript(projectRoot, input);
-    expect(result.status, result.stderr).toBe(0);
+    const result = await runExtraction(projectRoot, input);
     expect(result.output.importMap['src/main.ts']).toEqual(['deep/value.ts', 'exact.ts']);
     writeFileSync(join(projectRoot, 'tsconfig.json'), JSON.stringify({ extends: '@shared/config' }));
-    const inherited = runScript(projectRoot, input);
-    expect(inherited.status, inherited.stderr).toBe(0);
+    const inherited = await runExtraction(projectRoot, input);
     expect(inherited.output.importMap['src/main.ts']).toEqual(['shared/value.ts']);
   });
 
-  it('resolves package-inherited aliases through a filesystem alias for the project root', () => {
+  it('resolves package-inherited aliases through a filesystem alias for the project root', async () => {
     projectRoot = setupTree({
       'project/node_modules/@shared/config/package.json': JSON.stringify({ name: '@shared/config', tsconfig: 'base.json' }),
       'project/node_modules/@shared/config/base.json': JSON.stringify({ compilerOptions: { paths: { '@pkg/*': ['../../../shared/*'] } } }),
@@ -1249,12 +1223,11 @@ import('./' + name);`,
     });
     const alias = join(projectRoot, 'alias');
     symlinkSync(join(projectRoot, 'project'), alias, 'junction');
-    const result = runScript(alias, { projectRoot: alias, files: [
+    const result = await runExtraction(alias, { projectRoot: alias, files: [
       { path: 'tsconfig.json', language: 'json', fileCategory: 'config' },
       { path: 'src/main.ts', language: 'typescript', fileCategory: 'code' },
       { path: 'shared/value.ts', language: 'typescript', fileCategory: 'code' },
     ] });
-    expect(result.status, result.stderr).toBe(0);
     expect(result.output.importMap['src/main.ts']).toEqual(['shared/value.ts']);
   });
 
@@ -1321,38 +1294,36 @@ import('./' + name);`,
     expect(result.output).toBeNull();
   });
 
-  it.each(['jsconfig.json', 'tsconfig.json'])('resolves declaration-relative inherited aliases in %s', configName => {
+  it.each(['jsconfig.json', 'tsconfig.json'])('resolves declaration-relative inherited aliases in %s', async configName => {
     projectRoot = setupTree({
       'config/base.json': JSON.stringify({ compilerOptions: { paths: { '@/*': ['../lib/*'] } } }),
       [configName]: JSON.stringify({ extends: './config/base.json' }),
       'app/page.js': "import { value } from '@/thing.js'; export { value };",
       'lib/thing.js': 'export const value = 1;',
     });
-    const result = runScript(projectRoot, { projectRoot, files: [
+    const result = await runExtraction(projectRoot, { projectRoot, files: [
       { path: configName, language: 'json', fileCategory: 'config' },
       { path: 'app/page.js', language: 'javascript', fileCategory: 'code' },
       { path: 'lib/thing.js', language: 'javascript', fileCategory: 'code' },
     ] });
-    expect(result.status, result.stderr).toBe(0);
     expect(result.output.importMap['app/page.js']).toEqual(['lib/thing.js']);
   });
 
-  it('resolves jsconfig.json paths aliases in a JS-only project', () => {
+  it('resolves jsconfig.json paths aliases in a JS-only project', async () => {
     projectRoot = setupTree({
       'jsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@/*': ['./*'] } } }),
       'app/page.js': "import { value } from '@/lib/thing.js'; export { value };",
       'lib/thing.js': 'export const value = 1;',
     });
-    const result = runScript(projectRoot, { projectRoot, files: [
+    const result = await runExtraction(projectRoot, { projectRoot, files: [
       { path: 'jsconfig.json', language: 'json', fileCategory: 'config' },
       { path: 'app/page.js', language: 'javascript', fileCategory: 'code' },
       { path: 'lib/thing.js', language: 'javascript', fileCategory: 'code' },
     ] });
-    expect(result.status, result.stderr).toBe(0);
     expect(result.output.importMap['app/page.js']).toContain('lib/thing.js');
   });
 
-  it('prefers tsconfig.json over jsconfig.json when a directory holds both', () => {
+  it('prefers tsconfig.json over jsconfig.json when a directory holds both', async () => {
     projectRoot = setupTree({
       'tsconfig.json': JSON.stringify({ compilerOptions: { paths: { '@ts/*': ['./lib/*'] } } }),
       'jsconfig.json': JSON.stringify({ compilerOptions: { paths: { '@js/*': ['./lib/*'] } } }),
@@ -1360,14 +1331,13 @@ import('./' + name);`,
       'lib/thing.ts': 'export const value = 1;',
       'lib/other.ts': 'export const other = 2;',
     });
-    const result = runScript(projectRoot, { projectRoot, files: [
+    const result = await runExtraction(projectRoot, { projectRoot, files: [
       { path: 'tsconfig.json', language: 'json', fileCategory: 'config' },
       { path: 'jsconfig.json', language: 'json', fileCategory: 'config' },
       { path: 'src/app.ts', language: 'typescript', fileCategory: 'code' },
       { path: 'lib/thing.ts', language: 'typescript', fileCategory: 'code' },
       { path: 'lib/other.ts', language: 'typescript', fileCategory: 'code' },
     ] });
-    expect(result.status, result.stderr).toBe(0);
     expect(result.output.importMap['src/app.ts']).toEqual(['lib/thing.ts']);
   });
 
@@ -1384,14 +1354,14 @@ import('./' + name);`,
   // Before the fix, every such import resolved to null, leaving ESM-TS
   // projects with a near-edgeless knowledge graph.
 
-  it('resolves NodeNext .js → .ts relative imports (the main #294 case)', () => {
+  it('resolves NodeNext .js → .ts relative imports (the main #294 case)', async () => {
     projectRoot = setupTree({
       'src/index.ts': `import { resolveBackend } from './llm-backend-selector.js';\nimport { loadConfig } from './config.js';\n`,
       'src/llm-backend-selector.ts': `export function resolveBackend() {}\n`,
       'src/config.ts': `export function loadConfig() {}\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/index.ts', language: 'typescript', fileCategory: 'code' },
@@ -1400,21 +1370,20 @@ import('./' + name);`,
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/index.ts']).toEqual([
       'src/config.ts',
       'src/llm-backend-selector.ts',
     ]);
   });
 
-  it('resolves NodeNext .jsx → .tsx and .mjs → .mts rewrites', () => {
+  it('resolves NodeNext .jsx → .tsx and .mjs → .mts rewrites', async () => {
     projectRoot = setupTree({
       'src/index.ts': `import Comp from './Comp.jsx';\nimport { fn } from './worker.mjs';\n`,
       'src/Comp.tsx': `export default function Comp() {}\n`,
       'src/worker.mts': `export function fn() {}\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/index.ts', language: 'typescript', fileCategory: 'code' },
@@ -1423,14 +1392,13 @@ import('./' + name);`,
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/index.ts']).toEqual([
       'src/Comp.tsx',
       'src/worker.mts',
     ]);
   });
 
-  it('resolves to the .js when both .ts and .js exist on disk', () => {
+  it('resolves to the .js when both .ts and .js exist on disk', async () => {
     // Rare but possible during a partial migration: both `config.ts` and
     // `config.js` exist. An `import './config.js'` is an exact-disk match
     // and should resolve to that exact file — the NodeNext rewrite only
@@ -1443,7 +1411,7 @@ import('./' + name);`,
       'src/config.js': `export const x = 1;\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/index.ts', language: 'typescript', fileCategory: 'code' },
@@ -1452,11 +1420,10 @@ import('./' + name);`,
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/index.ts']).toEqual(['src/config.js']);
   });
 
-  it('still resolves traditional .js → .js imports unchanged', () => {
+  it('still resolves traditional .js → .js imports unchanged', async () => {
     // The rewrite must not break the case where `.js` IS the real file on
     // disk (pure JavaScript projects, untyped libraries).
     projectRoot = setupTree({
@@ -1464,7 +1431,7 @@ import('./' + name);`,
       'src/util.js': `export const x = 1;\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/index.js', language: 'javascript', fileCategory: 'code' },
@@ -1472,11 +1439,10 @@ import('./' + name);`,
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/index.js']).toEqual(['src/util.js']);
   });
 
-  it('leaves the historical "no extension" probe behaviour intact', () => {
+  it('leaves the historical "no extension" probe behaviour intact', async () => {
     // An import like `./utils` (no extension) must still go through the
     // append-extensions loop and resolve to `./utils.ts` — the new rewrite
     // path is only triggered when the import already ends with a compiled
@@ -1486,7 +1452,7 @@ import('./' + name);`,
       'src/utils.ts': `export function foo() {}\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/index.ts', language: 'typescript', fileCategory: 'code' },
@@ -1494,11 +1460,10 @@ import('./' + name);`,
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/index.ts']).toEqual(['src/utils.ts']);
   });
 
-  it('returns null (no resolution) for a .js import whose .ts source is missing', () => {
+  it('returns null (no resolution) for a .js import whose .ts source is missing', async () => {
     // The rewrite must NOT silently invent a target when neither the .js nor
     // the .ts file exists. The old behaviour would also return null for this
     // case — we're verifying the rewrite path doesn't regress it.
@@ -1506,27 +1471,25 @@ import('./' + name);`,
       'src/index.ts': `import './completely-missing.js';\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [{ path: 'src/index.ts', language: 'typescript', fileCategory: 'code' }],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/index.ts']).toEqual([]);
   });
 });
 
 export const workspaceTests = () => describe('extract-import-map.mjs — TypeScript workspace packages (#589)', () => {
-  it.each(['import helper', 'export import helper'])('uses require conditions for %s = require()', declaration => {
-    const result = runFixture({
+  it.each(['import helper', 'export import helper'])('uses require conditions for %s = require()', async declaration => {
+    const result = await extractFixture({
       'package.json': '{"workspaces":["packages/*"]}',
       'client.ts': `${declaration} = require('dual');`,
       'packages/dual/package.json': JSON.stringify({ name: 'dual', exports: { import: './import.js', require: './require.cjs' } }),
       'packages/dual/import.js': 'export const value = 1;',
       'packages/dual/require.cjs': 'module.exports = 2;',
     });
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.output.importMap['client.ts']).toEqual(['packages/dual/require.cjs']);
+    expect(result.importMap['client.ts']).toEqual(['packages/dual/require.cjs']);
   });
 
   it.each([
@@ -1534,9 +1497,9 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
     ['bundler', 'preserve', ['node'], 'node.js'],
     ['bundler', 'preserve', ['development'], 'development.js'],
     ['nodenext', 'nodenext', [], 'node.js'],
-  ])('uses %s resolution with custom conditions %j', (moduleResolution, module, customConditions, expected) => {
+  ])('uses %s resolution with custom conditions %j', async (moduleResolution, module, customConditions, expected) => {
     const conditions = { development: './development.js', node: './node.js', import: './browser.js', require: './common.cjs' };
-    const result = runFixture({
+    const result = await extractFixture({
       'package.json': JSON.stringify({ workspaces: ['packages/*'] }),
       'tsconfig.json': JSON.stringify({ compilerOptions: { moduleResolution, module, customConditions } }),
       'packages/dual/package.json': JSON.stringify({ name: 'dual', type: 'module', exports: { '.': conditions, './sub': conditions } }),
@@ -1546,37 +1509,50 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
       'packages/dual/development.js': 'export const value = 3;',
       'packages/dual/common.cjs': 'module.exports = 4;',
     });
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.output.importMap['client.mts']).toEqual([`packages/dual/${expected}`]);
+    expect(result.importMap['client.mts']).toEqual([`packages/dual/${expected}`]);
   });
 
   let projectRoot;
+  const projectRoots = [];
 
   afterEach(() => {
-    if (projectRoot) {
-      rmSync(projectRoot, { recursive: true, force: true });
-      projectRoot = null;
-    }
+    for (const root of projectRoots.splice(0)) rmSync(root, { recursive: true, force: true });
+    projectRoot = null;
   });
 
   // Build the fixture tree and derive the input file list from it, so every
   // fixture keeps its manifests (package.json / pnpm-workspace.yaml) in the
   // inventory — the workspace loader only consults scanned files.
-  function runFixture(tree, extraNodeArgs = []) {
+  function fixtureInput(tree) {
     projectRoot = setupTree(tree);
+    projectRoots.push(projectRoot);
     const files = Object.keys(tree).map(path => ({
       path,
       language: path.endsWith('.json') ? 'json' : (path.endsWith('.yaml') ? 'yaml' : 'typescript'),
       fileCategory: path.endsWith('.json') || path.endsWith('.yaml') ? 'config' : 'code',
     }));
-    return runScript(projectRoot, { projectRoot, files }, extraNodeArgs);
+    return { projectRoot, files };
   }
 
-  it('resolves a workspace package name to its source entry point', () => {
+  function runFixture(tree, extraNodeArgs = []) {
+    const input = fixtureInput(tree);
+    return runScript(input.projectRoot, input, extraNodeArgs);
+  }
+
+  async function extractFixture(tree) {
+    const input = fixtureInput(tree);
+    const outputPath = join(input.projectRoot, 'ua-eim-output.json');
+    const output = await extractImportMap(input, outputPath);
+    expect(JSON.parse(readFileSync(outputPath, 'utf-8'))).toEqual(output);
+    expect(output.failures).toEqual([]);
+    return output;
+  }
+
+  it('resolves a workspace package name to its source entry point', async () => {
     // Minimal repro from #589: no tsconfig at all, because workspaces do not
     // need one. `main` points at a gitignored `dist/` file that the scan does
     // not contain, so resolution has to fall back to `src/index.ts`.
-    const result = runFixture({
+    const result = await extractFixture({
       'package.json': JSON.stringify({ private: true, workspaces: ['packages/*', 'apps/*'] }),
       'packages/shared/package.json': JSON.stringify({ name: '@acme/shared', main: 'dist/index.js' }),
       'packages/shared/src/index.ts': 'export const VERSION = 1;\n',
@@ -1589,18 +1565,17 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
         'export const main = () => helper() + VERSION + react;\n',
     });
 
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.output.importMap['apps/web/src/main.ts']).toEqual([
+    expect(result.importMap['apps/web/src/main.ts']).toEqual([
       'apps/web/src/helper.ts',
       'packages/shared/src/index.ts',
     ]);
     // The bare `react` specifier stays external: totalEdges only counts the
     // relative control edge plus the workspace edge.
-    expect(result.output.stats.totalEdges).toBe(2);
+    expect(result.stats.totalEdges).toBe(2);
   });
 
-  it('uses YAML aliases and standard glob character classes for workspace selection', () => {
-    const result = runFixture({
+  it('uses YAML aliases and standard glob character classes for workspace selection', async () => {
+    const result = await extractFixture({
       'package.json': '{"private":true}',
       'pnpm-workspace.yaml': 'selection: &members ["packages/lib-[ab]", "apps/?eb"]\npackages: *members\n',
       'packages/lib-a/package.json': '{"name":"selected"}',
@@ -1610,8 +1585,7 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
       'apps/web/package.json': '{"name":"web"}',
       'apps/web/src/main.ts': "import 'selected'; import 'unselected';",
     });
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.output.importMap['apps/web/src/main.ts']).toEqual(['packages/lib-a/src/index.ts']);
+    expect(result.importMap['apps/web/src/main.ts']).toEqual(['packages/lib-a/src/index.ts']);
   });
 
   it('accepts YAML null for a root-only pnpm workspace package list', () => {
@@ -1637,8 +1611,8 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
     }
   });
 
-  it('reads multiline pnpm flow sequences with comments and quoted commas', () => {
-    const r = runFixture({
+  it('reads multiline pnpm flow sequences with comments and quoted commas', async () => {
+    const result = await extractFixture({
       'package.json': '{"private":true}',
       'pnpm-workspace.yaml': "packages: [\n  'packages/{shared,utils}', # libraries\n  'apps/*',\n]\ncatalog: {}\n",
       'packages/shared/package.json': '{"name":"@acme/shared","main":"index.js"}',
@@ -1648,15 +1622,14 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
       'apps/web/package.json': '{"name":"@acme/web"}',
       'apps/web/index.ts': "import '@acme/shared'; import '@acme/utils';",
     });
-    expect(r.status, r.stderr).toBe(0);
-    expect(r.output.importMap['apps/web/index.ts']).toEqual([
+    expect(result.importMap['apps/web/index.ts']).toEqual([
       'packages/shared/index.js', 'packages/utils/index.js',
     ]);
   });
 
-  it('resolves a legacy package main pointing at its own directory', () => {
+  it('resolves a legacy package main pointing at its own directory', async () => {
     for (const main of ['.', './']) {
-      const result = runFixture({
+      const result = await extractFixture({
         'package.json': '{"workspaces":["packages/*"]}',
         'packages/shared/package.json': JSON.stringify({ name: 'shared', main }),
         'packages/shared/index.js': 'module.exports = "entry";',
@@ -1664,13 +1637,12 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
         'packages/shared.js': 'module.exports = "sibling";',
         'src/index.cjs': "require('shared');",
       });
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.output.importMap['src/index.cjs']).toEqual(['packages/shared/index.js']);
+      expect(result.importMap['src/index.cjs']).toEqual(['packages/shared/index.js']);
     }
   });
 
-  it('normalizes a trailing slash in a legacy package main before probing', () => {
-    const r = runFixture({
+  it('normalizes a trailing slash in a legacy package main before probing', async () => {
+    const result = await extractFixture({
       'package.json': '{"workspaces":["packages/*"]}',
       'packages/shared/package.json': '{"name":"shared","main":"./lib/"}',
       'packages/shared/lib/index.js': 'module.exports = 1;',
@@ -1681,24 +1653,22 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
       'src/index.cjs': "require('shared');",
       'src/other.cjs': "require('other');",
     });
-    expect(r.status, r.stderr).toBe(0);
-    expect(r.output.importMap['src/index.cjs']).toEqual(['packages/shared/lib/index.js']);
-    expect(r.output.importMap['src/other.cjs']).toEqual(['packages/other/lib.js']);
+    expect(result.importMap['src/index.cjs']).toEqual(['packages/shared/lib/index.js']);
+    expect(result.importMap['src/other.cjs']).toEqual(['packages/other/lib.js']);
   });
 
-  it('accepts a BOM in both root and member workspace package manifests', () => {
-    const r = runFixture({
+  it('accepts a BOM in both root and member workspace package manifests', async () => {
+    const result = await extractFixture({
       'package.json': '\uFEFF{"workspaces":["packages/*"]}',
       'packages/shared/package.json': '\uFEFF{"name":"@acme/shared","main":"src/index.js"}',
       'packages/shared/src/index.ts': 'export const value = 1;',
       'src/index.ts': "import { value } from '@acme/shared';",
     });
-    expect(r.status, r.stderr).toBe(0);
-    expect(r.output.importMap['src/index.ts']).toEqual(['packages/shared/src/index.ts']);
+    expect(result.importMap['src/index.ts']).toEqual(['packages/shared/src/index.ts']);
   });
 
-  it('infers names for unnamed npm workspace members including scoped directories', () => {
-    const r = runFixture({
+  it('infers names for unnamed npm workspace members including scoped directories', async () => {
+    const result = await extractFixture({
       'package.json': '{"workspaces":["packages/shared","packages/@acme/*"]}',
       'packages/shared/package.json': '{"private":true,"main":"src/index.js"}',
       'packages/shared/src/index.ts': 'export const value = 1;',
@@ -1707,13 +1677,12 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
       'src/shared.ts': "import { value } from 'shared';",
       'src/extra.ts': "import { value } from '@acme/extra';",
     });
-    expect(r.status, r.stderr).toBe(0);
-    expect(r.output.importMap['src/shared.ts']).toEqual(['packages/shared/src/index.ts']);
-    expect(r.output.importMap['src/extra.ts']).toEqual(['packages/@acme/extra/index.js']);
+    expect(result.importMap['src/shared.ts']).toEqual(['packages/shared/src/index.ts']);
+    expect(result.importMap['src/extra.ts']).toEqual(['packages/@acme/extra/index.js']);
   });
 
-  it('resolves CommonJS directory slashes without treating them as file probes', () => {
-    const r = runFixture({
+  it('resolves CommonJS directory slashes without treating them as file probes', async () => {
+    const result = await extractFixture({
       'package.json': '{"workspaces":["packages/*"]}',
       'packages/shared/package.json': '{"name":"shared","main":"src/index.js"}',
       'packages/shared/src/index.js': 'module.exports = 1;',
@@ -1723,14 +1692,13 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
       'src/lib.cjs': "require('shared/lib/');",
       'src/esm.mjs': "import 'shared/lib/';",
     });
-    expect(r.status, r.stderr).toBe(0);
-    expect(r.output.importMap['src/root.cjs']).toEqual(['packages/shared/src/index.js']);
-    expect(r.output.importMap['src/lib.cjs']).toEqual(['packages/shared/lib/index.js']);
-    expect(r.output.importMap['src/esm.mjs']).toEqual([]);
+    expect(result.importMap['src/root.cjs']).toEqual(['packages/shared/src/index.js']);
+    expect(result.importMap['src/lib.cjs']).toEqual(['packages/shared/lib/index.js']);
+    expect(result.importMap['src/esm.mjs']).toEqual([]);
   });
 
-  it('resolves explicit CommonJS TypeScript workspace imports to the require target', () => {
-    const r = runFixture({
+  it('resolves explicit CommonJS TypeScript workspace imports to the require target', async () => {
+    const result = await extractFixture({
       'package.json': '{"workspaces":["packages/*"]}',
       'tsconfig.json': '{"compilerOptions":{"module":"commonjs"}}',
       'esm/tsconfig.json': '{"compilerOptions":{"module":"esnext"}}',
@@ -1740,13 +1708,12 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
       'src/index.ts': "import { value } from '@acme/shared';",
       'esm/index.ts': "import { value } from '@acme/shared';",
     });
-    expect(r.status, r.stderr).toBe(0);
-    expect(r.output.importMap['src/index.ts']).toEqual(['packages/shared/src/cjs.ts']);
-    expect(r.output.importMap['esm/index.ts']).toEqual(['packages/shared/src/esm.ts']);
+    expect(result.importMap['src/index.ts']).toEqual(['packages/shared/src/cjs.ts']);
+    expect(result.importMap['esm/index.ts']).toEqual(['packages/shared/src/esm.ts']);
   });
 
-  it('selects workspace export conditions for static, dynamic and require imports', () => {
-    const result = runFixture({
+  it('selects workspace export conditions for static, dynamic and require imports', async () => {
+    const result = await extractFixture({
       'package.json': '{"workspaces":["packages/*"]}',
       'tsconfig.json': '{"compilerOptions":{"module":"nodenext"}}',
       'compiled/tsconfig.json': '{"compilerOptions":{"module":"commonjs"}}',
@@ -1763,19 +1730,18 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
       'src/mixed.cjs': "const loaded = import('shared'); const sync = require('shared');",
       'compiled/dynamic.ts': "const loaded = import('shared');",
     });
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.output.importMap['src/dynamic.cts']).toEqual(['packages/shared/esm.ts']);
-    expect(result.output.importMap['src/dynamic.cjs']).toEqual(['packages/shared/esm.ts']);
-    expect(result.output.importMap['src/static.cts']).toEqual(['packages/shared/cjs.ts']);
-    expect(result.output.importMap['src/static.ts']).toEqual(['packages/shared/cjs.ts']);
-    expect(result.output.importMap['src/dynamic.ts']).toEqual(['packages/shared/esm.ts']);
-    expect(result.output.importMap['esm/static.ts']).toEqual(['packages/shared/esm.ts']);
-    expect(result.output.importMap['src/mixed.cjs']).toEqual(['packages/shared/cjs.ts', 'packages/shared/esm.ts']);
-    expect(result.output.importMap['compiled/dynamic.ts']).toEqual(['packages/shared/cjs.ts']);
+    expect(result.importMap['src/dynamic.cts']).toEqual(['packages/shared/esm.ts']);
+    expect(result.importMap['src/dynamic.cjs']).toEqual(['packages/shared/esm.ts']);
+    expect(result.importMap['src/static.cts']).toEqual(['packages/shared/cjs.ts']);
+    expect(result.importMap['src/static.ts']).toEqual(['packages/shared/cjs.ts']);
+    expect(result.importMap['src/dynamic.ts']).toEqual(['packages/shared/esm.ts']);
+    expect(result.importMap['esm/static.ts']).toEqual(['packages/shared/esm.ts']);
+    expect(result.importMap['src/mixed.cjs']).toEqual(['packages/shared/cjs.ts', 'packages/shared/esm.ts']);
+    expect(result.importMap['compiled/dynamic.ts']).toEqual(['packages/shared/cjs.ts']);
   });
 
-  it('does not connect workspace imports blocked by the export map', () => {
-    const result = runFixture({
+  it('does not connect workspace imports blocked by the export map', async () => {
+    const result = await extractFixture({
       'package.json': '{"workspaces":["packages/*"]}',
       'packages/shared/package.json': '{"name":"shared","exports":{".":null,"./public":"./public.ts","./blocked":null,"./conditional":{"require":"./private.ts"}}}',
       'packages/shared/src/index.ts': 'export {};',
@@ -1788,33 +1754,30 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
       'packages/root-only/private.ts': 'export {};',
       'src/main.ts': "import 'shared'; import 'shared/public'; import 'shared/private'; import 'shared/blocked'; import 'shared/conditional'; import 'root-only/private';",
     });
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.output.importMap['src/main.ts']).toEqual(['packages/shared/public.ts']);
+    expect(result.importMap['src/main.ts']).toEqual(['packages/shared/public.ts']);
   });
 
-  it('respects null conditional exports without selecting later defaults', () => {
-    const result = runFixture({
+  it('respects null conditional exports without selecting later defaults', async () => {
+    const result = await extractFixture({
       'package.json': '{"workspaces":["packages/*"]}',
       'packages/blocked/package.json': '{"name":"blocked","exports":{"node":{"require":null},"default":"./index.js"}}',
       'packages/blocked/index.js': 'module.exports = 1;',
       'src/main.cjs': "require('blocked');",
     });
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.output.importMap['src/main.cjs']).toEqual([]);
+    expect(result.importMap['src/main.cjs']).toEqual([]);
     const nativeRequire = createRequire(join(projectRoot, 'packages/blocked/consumer.cjs'));
     expect(() => nativeRequire.resolve('blocked')).toThrow(expect.objectContaining({ code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' }));
   });
 
-  it('uses a runtime default before a nested type-only workspace target', () => {
-    const r = runFixture({
+  it('uses a runtime default before a nested type-only workspace target', async () => {
+    const result = await extractFixture({
       'package.json': '{"workspaces":["packages/*"]}',
       'packages/shared/package.json': '{"name":"@acme/shared","exports":{"node":{"types":"./node.d.ts"},"default":"./runtime.ts"}}',
       'packages/shared/node.d.ts': 'export declare const value: number;',
       'packages/shared/runtime.ts': 'export const value = 2;',
       'src/index.ts': "import { value } from '@acme/shared';",
     });
-    expect(r.status, r.stderr).toBe(0);
-    expect(r.output.importMap['src/index.ts']).toEqual(['packages/shared/runtime.ts']);
+    expect(result.importMap['src/index.ts']).toEqual(['packages/shared/runtime.ts']);
   });
 
   it('reads only manifests selected by the root workspace declaration', () => {
@@ -1843,8 +1806,8 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
     expect(r.stderr).not.toContain('unexpected non-member manifest read');
   });
 
-  it('keeps a quoted brace glob together in a pnpm flow sequence', () => {
-    const r = runFixture({
+  it('keeps a quoted brace glob together in a pnpm flow sequence', async () => {
+    const result = await extractFixture({
       'package.json': '{"private":true}',
       'pnpm-workspace.yaml': "packages: ['packages/{shared,utils}', \"apps/*\"]\n",
       'packages/shared/package.json': '{"name":"@acme/shared","main":"src/index.ts"}',
@@ -1854,14 +1817,13 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
       'apps/web/package.json': '{"name":"@acme/web"}',
       'apps/web/index.ts': "import { shared } from '@acme/shared';\nimport { utils } from '@acme/utils';",
     });
-    expect(r.status, r.stderr).toBe(0);
-    expect(r.output.importMap['apps/web/index.ts']).toEqual([
+    expect(result.importMap['apps/web/index.ts']).toEqual([
       'packages/shared/src/index.ts', 'packages/utils/src/index.ts',
     ]);
   });
 
-  it('uses the most specific wildcard exports before conventional paths', () => {
-    const r = runFixture({
+  it('uses the most specific wildcard exports before conventional paths', async () => {
+    const result = await extractFixture({
       'package.json': '{"workspaces":["packages/*"]}',
       'packages/shared/package.json': JSON.stringify({
         name: '@acme/shared',
@@ -1879,16 +1841,15 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
       'src/wild.ts': "import { value } from '@acme/shared/features/example';",
       'src/exact.ts': "import { value } from '@acme/shared/features/exact';",
     });
-    expect(r.status, r.stderr).toBe(0);
-    expect(r.output.importMap['src/wild.ts']).toEqual(['packages/shared/src/internal/example.ts']);
-    expect(r.output.importMap['src/exact.ts']).toEqual(['packages/shared/src/exact.ts']);
+    expect(result.importMap['src/wild.ts']).toEqual(['packages/shared/src/internal/example.ts']);
+    expect(result.importMap['src/exact.ts']).toEqual(['packages/shared/src/exact.ts']);
   });
 
-  it('resolves deep imports through the matched package exports map', () => {
+  it('resolves deep imports through the matched package exports map', async () => {
     // Reviewer follow-up on #589: `./sub` can point anywhere inside the
     // package, so joining the subpath onto the package directory is not
     // enough — the exports map has to be consulted.
-    const result = runFixture({
+    const result = await extractFixture({
       'package.json': JSON.stringify({ private: true, workspaces: ['packages/*', 'apps/*'] }),
       'packages/shared/package.json': JSON.stringify({
         name: '@acme/shared',
@@ -1904,18 +1865,17 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
         "import { sub } from '@acme/shared/sub';\n",
     });
 
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.output.importMap['apps/web/src/main.ts']).toEqual([
+    expect(result.importMap['apps/web/src/main.ts']).toEqual([
       'packages/shared/src/features/sub.ts',
       'packages/shared/src/index.ts',
     ]);
   });
 
-  it('treats a top-level conditional exports object as the package root export', () => {
+  it('treats a top-level conditional exports object as the package root export', async () => {
     // Node allows the whole `exports` object to be a condition map for the
     // root subpath (no "." key). Ignoring that shape used to make resolution
     // fall through to the conventional src/index.ts fallback, i.e. the decoy.
-    const result = runFixture({
+    const result = await extractFixture({
       'package.json': JSON.stringify({ private: true, workspaces: ['packages/*'] }),
       'packages/shared/package.json': JSON.stringify({
         name: '@acme/shared',
@@ -1930,47 +1890,43 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
       'apps/web/src/main.ts': "import { VERSION } from '@acme/shared';\n",
     });
 
-    expect(result.status, result.stderr).toBe(0);
     // `import` outranks `default`; both targets exist in the inventory, so a
     // resolver that dropped the condition map would pick src/index.ts instead.
-    expect(result.output.importMap['apps/web/src/main.ts']).toEqual([
+    expect(result.importMap['apps/web/src/main.ts']).toEqual([
       'packages/shared/src/public.ts',
     ]);
   });
 
-  it('falls back to dir/ and dir/src/ probes for deep imports without an exports map', () => {
+  it('falls back to dir/ and dir/src/ probes for deep imports without an exports map', async () => {
     // Yarn-style `{ packages: [] }` workspaces object; the deep subpath has no
     // `exports` entry, so the resolver tries `dir/<subpath>` then
     // `dir/src/<subpath>`.
-    const result = runFixture({
+    const result = await extractFixture({
       'package.json': JSON.stringify({ private: true, workspaces: { packages: ['packages/*'] } }),
       'packages/kit/package.json': JSON.stringify({ name: '@acme/kit', main: 'dist/index.js' }),
       'packages/kit/src/features/thing.ts': 'export const thing = 3;\n',
       'apps/web/src/main.ts': "import { thing } from '@acme/kit/features/thing';\n",
     });
 
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.output.importMap['apps/web/src/main.ts']).toEqual([
+    expect(result.importMap['apps/web/src/main.ts']).toEqual([
       'packages/kit/src/features/thing.ts',
     ]);
   });
 
-  it('reads a leading BOM in the root pnpm workspace manifest', () => {
-    const result = runFixture({
+  it('reads a leading BOM in the root pnpm workspace manifest', async () => {
+    const result = await extractFixture({
       'package.json': '{"name":"root","private":true}',
       'pnpm-workspace.yaml': '\uFEFFpackages:\n  - packages/*\n',
       'packages/shared/package.json': '{"name":"shared","main":"index.js"}',
       'packages/shared/index.js': 'export const value = 1;',
       'src/index.mjs': "import 'shared';",
     });
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.output.failures).toEqual([]);
-    expect(result.output.importMap['src/index.mjs']).toEqual(['packages/shared/index.js']);
+    expect(result.importMap['src/index.mjs']).toEqual(['packages/shared/index.js']);
   });
 
-  it('skips hidden directories unless the workspace glob selects them explicitly', () => {
+  it('skips hidden directories unless the workspace glob selects them explicitly', async () => {
     for (const patterns of [['packages/*', 'packages/.named'], ['packages/**', 'packages/.named']]) {
-      const result = runFixture({
+      const result = await extractFixture({
         'package.json': JSON.stringify({ workspaces: patterns }),
         'packages/.fixtures/package.json': '{ malformed',
         'packages/nested/.fixtures/package.json': '{ malformed',
@@ -1981,15 +1937,13 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
         'packages/.named/index.js': 'export const value = 2;',
         'src/index.mjs': "import 'public'; import 'explicit';",
       });
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.output.failures).toEqual([]);
-      expect(result.output.importMap['src/index.mjs']).toEqual([
+      expect(result.importMap['src/index.mjs']).toEqual([
         'packages/.named/index.js', 'packages/public/index.js',
       ]);
     }
   });
 
-  it('honors npm workspace exclusions and later re-inclusions', () => {
+  it('honors npm workspace exclusions and later re-inclusions', async () => {
     const cases = [
       // A later literal entry removes the preceding matching ignore but not
       // unrelated ignores. Name inference uses the same membership decision.
@@ -1999,7 +1953,7 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
       [['packages/*', '!packages/{legacy,retired}', 'packages/legacy'], ['legacy', 'retired']],
     ];
     for (const [workspaces, selected] of cases) {
-      const result = runFixture({
+      const result = await extractFixture({
         'package.json': JSON.stringify({ workspaces }),
         'packages/legacy/package.json': '{"main":"index.js"}',
         'packages/legacy/index.js': 'export const value = 1;',
@@ -2007,15 +1961,14 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
         'packages/retired/index.js': 'export const value = 2;',
         'src/index.mjs': "import 'legacy'; import 'retired';",
       });
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.output.importMap['src/index.mjs']).toEqual(
+      expect(result.importMap['src/index.mjs']).toEqual(
         selected.map(name => `packages/${name}/index.js`),
       );
     }
   });
 
-  it('keeps npm and pnpm workspace exclusions scoped to their own manifests', () => {
-    const result = runFixture({
+  it('keeps npm and pnpm workspace exclusions scoped to their own manifests', async () => {
+    const result = await extractFixture({
       'package.json': '{"workspaces":["packages/*","!packages/pnpm-only"]}',
       'pnpm-workspace.yaml': "packages: ['packages/*', '!packages/npm-only']\n",
       'packages/npm-only/package.json': '{"main":"index.js"}',
@@ -2024,15 +1977,14 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
       'packages/pnpm-only/index.js': 'export const value = 2;',
       'src/index.mjs': "import 'npm-only'; import 'pnpm-only';",
     });
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.output.importMap['src/index.mjs']).toEqual([
+    expect(result.importMap['src/index.mjs']).toEqual([
       'packages/npm-only/index.js',
       'packages/pnpm-only/index.js',
     ]);
   });
 
-  it('discovers pnpm workspace globs and prefers the import export condition', () => {
-    const result = runFixture({
+  it('discovers pnpm workspace globs and prefers the import export condition', async () => {
+    const result = await extractFixture({
       'package.json': JSON.stringify({ private: true }),
       'pnpm-workspace.yaml': "packages:\n  - 'packages/*'\n  - \"apps/*\"\n\nallowBuilds:\n  esbuild: true\n",
       'packages/utils/package.json': JSON.stringify({
@@ -2051,24 +2003,23 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
       'apps/web/src/main.ts': "import { u } from 'utils';\n",
     });
 
-    expect(result.status, result.stderr).toBe(0);
     // The top-level `import` condition wins over `default`, and its nested
     // `default` target wins over `types`. The target is deliberately different
     // from src/index.ts so the assertion distinguishes the exports path from
     // the conventional src/index fallback.
-    expect(result.output.importMap['apps/web/src/main.ts']).toEqual([
+    expect(result.importMap['apps/web/src/main.ts']).toEqual([
       'packages/utils/src/public.ts',
     ]);
-    expect(result.output.importMap['apps/web/src/main.ts']).not.toContain(
+    expect(result.importMap['apps/web/src/main.ts']).not.toContain(
       'packages/utils/src/index.ts',
     );
   });
 
-  it('expands brace alternations in workspace globs', () => {
+  it('expands brace alternations in workspace globs', async () => {
     // npm documents workspace entries as globs, so `packages/{shared,utils}`
     // selects both directories. Treating the braces as literals matched
     // neither, leaving the package index empty and dropping both imports.
-    const result = runFixture({
+    const result = await extractFixture({
       'package.json': JSON.stringify({
         private: true,
         workspaces: ['packages/{shared,utils}'],
@@ -2082,19 +2033,18 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
         "import { utils } from '@acme/utils';\n",
     });
 
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.output.importMap['apps/web/src/main.ts']).toEqual([
+    expect(result.importMap['apps/web/src/main.ts']).toEqual([
       'packages/shared/src/index.ts',
       'packages/utils/src/index.ts',
     ]);
   });
 
-  it('indexes the pnpm workspace root as an importable package', () => {
+  it('indexes the pnpm workspace root as an importable package', async () => {
     // pnpm lists the root project in `pnpm ls -r`, so a named root package is
     // importable by children that depend on it through workspace:*. The root
     // manifest must enter the package index and its empty package directory
     // ("") must pass the target-containment probe for exports targets.
-    const result = runFixture({
+    const result = await extractFixture({
       'package.json': JSON.stringify({
         name: '@acme/root',
         private: true,
@@ -2118,19 +2068,18 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
         "import { shared } from '@acme/root/shared';\n",
     });
 
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.output.importMap['packages/child/src/index.ts']).toEqual([
+    expect(result.importMap['packages/child/src/index.ts']).toEqual([
       'src/root.ts',
       'src/shared.ts',
     ]);
   });
 
-  it('ignores nested pnpm-workspace.yaml manifests outside the project root', () => {
+  it('ignores nested pnpm-workspace.yaml manifests outside the project root', async () => {
     // This repo ships understand-anything-plugin/pnpm-workspace.yaml for
     // standalone plugin development. pnpm only honors the workspace manifest
     // at the workspace root, so the nested glob must not turn
     // understand-anything-plugin/packages/shared into a root workspace member.
-    const result = runFixture({
+    const result = await extractFixture({
       'package.json': JSON.stringify({ private: true }),
       'understand-anything-plugin/pnpm-workspace.yaml': "packages:\n  - 'packages/*'\n",
       'understand-anything-plugin/packages/shared/package.json': JSON.stringify({
@@ -2141,8 +2090,7 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
       'apps/web/src/main.ts': "import { VERSION } from '@acme/shared';\n",
     });
 
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.output.importMap['apps/web/src/main.ts']).toEqual([]);
+    expect(result.importMap['apps/web/src/main.ts']).toEqual([]);
   });
 
   it('ignores package.json read/parse failures outside workspace globs', () => {
@@ -2207,12 +2155,12 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
     expect(result.output.importMap['src/index.ts']).toEqual(['src/local.ts']);
   });
 
-  it('uses require conditions for CJS require() sources and import conditions for ESM imports', () => {
+  it('uses require conditions for CJS require() sources and import conditions for ESM imports', async () => {
     // A dual package can point `import` and `require` at different files. Both
     // consumers name the same package, so only the source kind can decide
     // between the ESM and CJS targets (`node`/`default` must not win over
     // `require` for require() sources).
-    const result = runFixture({
+    const result = await extractFixture({
       'package.json': JSON.stringify({ private: true, workspaces: ['packages/*', 'apps/*'] }),
       'packages/shared/package.json': JSON.stringify({
         name: '@acme/shared',
@@ -2243,24 +2191,23 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
         "const { sub } = require('@acme/shared/sub');\n",
     });
 
-    expect(result.status, result.stderr).toBe(0);
     // ESM importer: the `import` condition wins for entry and deep subpath.
-    expect(result.output.importMap['apps/web/src/main.mjs']).toEqual([
+    expect(result.importMap['apps/web/src/main.mjs']).toEqual([
       'packages/shared/src/esm.ts',
       'packages/shared/src/sub-esm.ts',
     ]);
     // CJS consumer: the `require` condition wins, not import/node/default.
-    expect(result.output.importMap['apps/web/src/consumer.cjs']).toEqual([
+    expect(result.importMap['apps/web/src/consumer.cjs']).toEqual([
       'packages/shared/src/cjs.ts',
       'packages/shared/src/sub-cjs.ts',
     ]);
   });
 
-  it('honors the node condition for ESM imports', () => {
+  it('honors the node condition for ESM imports', async () => {
     // Node ESM consumers get the `node` condition. Without it, a package like
     // { "node": { "import": "./src/node.mjs" }, "default": "./src/browser.mjs" }
     // falls through to the browser target.
-    const result = runFixture({
+    const result = await extractFixture({
       'package.json': JSON.stringify({ private: true, workspaces: ['packages/*'] }),
       'packages/shared/package.json': JSON.stringify({
         name: '@acme/shared',
@@ -2274,10 +2221,9 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
       'apps/web/src/main.mjs': "import { VERSION } from '@acme/shared';\n",
     });
 
-    expect(result.status, result.stderr).toBe(0);
     // `node` outranks `default`, and its nested `import` condition resolves
     // inside it; resolving to browser.mjs would mean the node branch was skipped.
-    expect(result.output.importMap['apps/web/src/main.mjs']).toEqual([
+    expect(result.importMap['apps/web/src/main.mjs']).toEqual([
       'packages/shared/src/node.mjs',
     ]);
   });
@@ -2292,8 +2238,8 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
     };
   }
 
-  it('uses Node addon and module-sync exports for import and require', () => {
-    const result = runFixture({
+  it('uses Node addon and module-sync exports for import and require', async () => {
+    const result = await extractFixture({
       'package.json': '{"workspaces":["packages/*"]}',
       'packages/shared/package.json': JSON.stringify({
         name: '@acme/shared',
@@ -2308,49 +2254,46 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
       'src/importer.mjs': "import '@acme/shared'; import '@acme/shared/sync';",
       'src/consumer.cjs': "require('@acme/shared'); require('@acme/shared/sync');",
     });
-    expect(result.status, result.stderr).toBe(0);
     const expected = [
       'packages/shared/native.cjs',
       process.features.require_module ? 'packages/shared/sync.cjs' : 'packages/shared/fallback.cjs',
     ].sort();
-    expect(result.output.importMap['src/importer.mjs']).toEqual(expected);
-    expect(result.output.importMap['src/consumer.cjs']).toEqual(expected);
+    expect(result.importMap['src/importer.mjs']).toEqual(expected);
+    expect(result.importMap['src/consumer.cjs']).toEqual(expected);
   });
 
-  it('evaluates active export conditions in manifest declaration order', () => {
+  it('evaluates active export conditions in manifest declaration order', async () => {
     // Node walks condition keys in object order, so `node` declared before
     // `import` must select node.mjs; the old fixed ranking always picked
     // import and attributed the edge to the wrong implementation.
-    const result = runFixture(dualConditionFixture({
+    const result = await extractFixture(dualConditionFixture({
       node: './src/node.mjs',
       import: './src/esm.mjs',
     }));
 
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.output.importMap['apps/web/src/main.mjs']).toEqual([
+    expect(result.importMap['apps/web/src/main.mjs']).toEqual([
       'packages/shared/src/node.mjs',
     ]);
   });
 
-  it('selects the import target when it is declared before node', () => {
+  it('selects the import target when it is declared before node', async () => {
     // Control for the test above: the winner is manifest order, not a fixed
     // condition ranking, so reversing the keys reverses the resolved file.
-    const result = runFixture(dualConditionFixture({
+    const result = await extractFixture(dualConditionFixture({
       import: './src/esm.mjs',
       node: './src/node.mjs',
     }));
 
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.output.importMap['apps/web/src/main.mjs']).toEqual([
+    expect(result.importMap['apps/web/src/main.mjs']).toEqual([
       'packages/shared/src/esm.mjs',
     ]);
   });
 
-  it('prefers main over module for require() on packages without exports', () => {
+  it('prefers main over module for require() on packages without exports', async () => {
     // Legacy dual-entry packages have no `exports`: `module` is the ESM entry
     // and `main` the CommonJS one. A require() consumer must get main, while
     // an ESM import keeps the historical source→module→main order.
-    const result = runFixture({
+    const result = await extractFixture({
       'package.json': JSON.stringify({ private: true, workspaces: ['packages/*', 'apps/*'] }),
       'packages/shared/package.json': JSON.stringify({
         name: '@acme/shared',
@@ -2363,20 +2306,19 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
       'apps/web/src/consumer.cjs': "const { VERSION } = require('@acme/shared');\n",
     });
 
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.output.importMap['apps/web/src/main.mjs']).toEqual([
+    expect(result.importMap['apps/web/src/main.mjs']).toEqual([
       'packages/shared/src/esm.mjs',
     ]);
     // require() prefers main (CJS) before module (ESM).
-    expect(result.output.importMap['apps/web/src/consumer.cjs']).toEqual([
+    expect(result.importMap['apps/web/src/consumer.cjs']).toEqual([
       'packages/shared/src/cjs.cjs',
     ]);
   });
 
-  it('treats an array root exports list as the package root export', () => {
+  it('treats an array root exports list as the package root export', async () => {
     // An array is a fallback target list for the root export; dropping it made
     // resolution fall through to the conventional src/index.ts (the decoy).
-    const result = runFixture({
+    const result = await extractFixture({
       'package.json': JSON.stringify({ private: true, workspaces: ['packages/*'] }),
       'packages/shared/package.json': JSON.stringify({
         name: '@acme/shared',
@@ -2388,18 +2330,17 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
       'apps/web/src/main.ts': "import { VERSION } from '@acme/shared';\n",
     });
 
-    expect(result.status, result.stderr).toBe(0);
     // First array entry wins over later entries and the src/index decoy.
-    expect(result.output.importMap['apps/web/src/main.ts']).toEqual([
+    expect(result.importMap['apps/web/src/main.ts']).toEqual([
       'packages/shared/src/public.ts',
     ]);
   });
 
-  it('never resolves Node builtin modules to same-named workspace packages', () => {
+  it('never resolves Node builtin modules to same-named workspace packages', async () => {
     // Builtins always win over node_modules in Node, so a local workspace
     // package named `util` must not capture import 'util' (or builtin subpaths
     // such as 'util/types' / the node: prefix).
-    const result = runFixture({
+    const result = await extractFixture({
       'package.json': JSON.stringify({ private: true, workspaces: ['packages/*', 'apps/*'] }),
       'packages/util/package.json': JSON.stringify({ name: 'util', main: 'src/index.ts' }),
       'packages/util/src/index.ts': 'export const util = 1;\n',
@@ -2412,32 +2353,30 @@ export const workspaceTests = () => describe('extract-import-map.mjs — TypeScr
         "import { kit } from '@acme/kit';\n",
     });
 
-    expect(result.status, result.stderr).toBe(0);
     // Only the real workspace package resolves; every builtin stays external.
-    expect(result.output.importMap['apps/web/src/main.ts']).toEqual([
+    expect(result.importMap['apps/web/src/main.ts']).toEqual([
       'packages/kit/src/index.ts',
     ]);
   });
 
-  it('still drops bare external imports when no workspace manifests exist', () => {
+  it('still drops bare external imports when no workspace manifests exist', async () => {
     // Regression guard: the workspace branch is consulted for every bare
     // specifier, so a project without workspace manifests must keep dropping
     // external packages instead of resolving them somewhere unexpected.
-    const result = runFixture({
+    const result = await extractFixture({
       'src/index.ts':
         "import express from 'express';\n" +
         "import { local } from './local';\n",
       'src/local.ts': 'export const local = 1;\n',
     });
 
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.output.importMap['src/index.ts']).toEqual(['src/local.ts']);
-    expect(result.output.stats.totalEdges).toBe(1);
+    expect(result.importMap['src/index.ts']).toEqual(['src/local.ts']);
+    expect(result.stats.totalEdges).toBe(1);
   });
 });
 
 export const pythonTests = () => describe('extract-import-map.mjs — Python resolver', () => {
-  it('resolves namespace package submodules in src layouts without creating package nodes', () => {
+  it('resolves namespace package submodules in src layouts without creating package nodes', async () => {
     const source = {
       'tests/test_namespace.py': 'from namespace_pkg import helper\nfrom namespace_pkg.deep import child\nfrom namespace_pkg import absent\n',
       'src/namespace_pkg/helper.py': 'VALUE = 42\n',
@@ -2445,8 +2384,7 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
       'src/namespace_pkg/other.py': 'VALUE = 44\n',
     };
     projectRoot = setupTree(source);
-    const result = runScript(projectRoot, { projectRoot, files: Object.keys(source).map(path => ({ path, language: 'python', fileCategory: 'code' })) });
-    expect(result.status, result.stderr).toBe(0);
+    const result = await runExtraction(projectRoot, { projectRoot, files: Object.keys(source).map(path => ({ path, language: 'python', fileCategory: 'code' })) });
     expect(result.output.importMap['tests/test_namespace.py']).toEqual(['src/namespace_pkg/deep/child.py', 'src/namespace_pkg/helper.py']);
   });
 
@@ -2468,7 +2406,7 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
     }
   });
 
-  it('resolves python relative imports', () => {
+  it('resolves python relative imports', async () => {
     projectRoot = setupTree({
       'src/app.py': `from . import helpers\nfrom .utils import shout\nfrom ..core import boot\n`,
       'src/helpers.py': `def help(): pass\n`,
@@ -2476,7 +2414,7 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
       'core.py': `def boot(): pass\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/app.py', language: 'python', fileCategory: 'code' },
@@ -2486,7 +2424,6 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
       ],
     });
 
-    expect(result.status).toBe(0);
     // `from . import helpers` resolves `helpers` as a sibling submodule
     // (`src/helpers.py`) even though `src/__init__.py` is absent — PEP 328
     // implicit namespace packages don't require it. `from .utils import shout`
@@ -2498,7 +2435,7 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
     ]);
   });
 
-  it('resolves the submodule of `from pkg import submodule as alias` (#806)', () => {
+  it('resolves the submodule of `from pkg import submodule as alias` (#806)', async () => {
     projectRoot = setupTree({
       'app/__init__.py': '',
       'app/routes/__init__.py': `from . import desk\n`,
@@ -2508,7 +2445,7 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
       'app/routes/both.py': `from . import desk as d, feed\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         'app/__init__.py',
@@ -2520,7 +2457,6 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
       ].map(path => ({ path, language: 'python', fileCategory: 'code' })),
     });
 
-    expect(result.status).toBe(0);
     // The `as` clause only renames the binding: the edge still goes to the
     // submodule, exactly as `from app.routes import desk` resolves.
     expect(result.output.importMap['main.py']).toEqual([
@@ -2533,7 +2469,7 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
     ]);
   });
 
-  it('falls back to the package __init__.py for `from . import NAME` / `from .. import NAME` (#727)', () => {
+  it('falls back to the package __init__.py for `from . import NAME` / `from .. import NAME` (#727)', async () => {
     projectRoot = setupTree({
       'pkg/__init__.py': `class BaseAnalyzer:\n    pass\n`,
       'pkg/stats/__init__.py': `LIMIT = 10\n`,
@@ -2545,7 +2481,7 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
       'pkg/core/star.py': `from .. import *\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         'pkg/__init__.py',
@@ -2558,7 +2494,6 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
       ].map(path => ({ path, language: 'python', fileCategory: 'code' })),
     });
 
-    expect(result.status).toBe(0);
     // `from .. import *` binds from the parent package's __init__.py.
     expect(result.output.importMap['pkg/core/star.py']).toEqual(['pkg/__init__.py']);
     // The importer is its own package `__init__.py`: no self-edge.
@@ -2580,7 +2515,7 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
   // dropped when no `__init__.py` was present at the importer's package
   // dir, because resolvePythonProbe gated specifier probing on the package
   // marker. Modern Python (PEP 420 namespace packages) commonly omits it.
-  it('resolves `from . import x` for namespace packages (no __init__.py)', () => {
+  it('resolves `from . import x` for namespace packages (no __init__.py)', async () => {
     projectRoot = setupTree({
       'src/svc/main.py':
         `from . import helpers, util\nfrom . import nested\n`,
@@ -2590,7 +2525,7 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
       // Crucially: NO src/svc/__init__.py — namespace package
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/svc/main.py', language: 'python', fileCategory: 'code' },
@@ -2600,7 +2535,6 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
       ],
     });
 
-    expect(result.status).toBe(0);
     // All three siblings should resolve — helpers.py + util.py as direct
     // .py modules, nested/ as a package via its __init__.py.
     expect(result.output.importMap['src/svc/main.py']).toEqual([
@@ -2610,7 +2544,7 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
     ]);
   });
 
-  it('resolves python absolute imports and __init__.py matching', () => {
+  it('resolves python absolute imports and __init__.py matching', async () => {
     projectRoot = setupTree({
       'main.py': `import src.utils.formatter\nfrom src.utils import formatter\nfrom src import config\n`,
       'src/__init__.py': '',
@@ -2619,7 +2553,7 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
       'src/config.py': `DEBUG = True\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'main.py', language: 'python', fileCategory: 'code' },
@@ -2630,7 +2564,6 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
       ],
     });
 
-    expect(result.status).toBe(0);
     // `import src.utils.formatter` -> src/utils/formatter.py
     // `from src.utils import formatter` -> src/utils/__init__.py + src/utils/formatter.py
     // `from src import config` -> src/__init__.py + src/config.py
@@ -2642,13 +2575,13 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
     ]);
   });
 
-  it('drops python external package imports', () => {
+  it('drops python external package imports', async () => {
     projectRoot = setupTree({
       'app.py': `import os\nimport sys\nimport requests\nfrom datetime import datetime\nfrom .local import thing\n`,
       'local.py': `thing = 1\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'app.py', language: 'python', fileCategory: 'code' },
@@ -2656,7 +2589,6 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
       ],
     });
 
-    expect(result.status).toBe(0);
     // os/sys/requests/datetime are external; only ./local resolves.
     expect(result.output.importMap['app.py']).toEqual(['local.py']);
   });
@@ -2667,7 +2599,7 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
   // on sys.path — never the package itself. Offering one let a module inside
   // the package shadow the stdlib module of the same name, and let a module
   // resolve to itself.
-  it('does not treat a package directory as a sys.path root', () => {
+  it('does not treat a package directory as a sys.path root', async () => {
     projectRoot = setupTree({
       'service/app/__init__.py': `# package\n`,
       // `service/app/logging.py` shadows the stdlib `logging` module by name.
@@ -2677,7 +2609,7 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
       'service/app/main.py': `from app.logging import get_logger\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'service/app/__init__.py', language: 'python', fileCategory: 'code' },
@@ -2686,7 +2618,6 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
       ],
     });
 
-    expect(result.status).toBe(0);
     // `import logging` inside the package is the stdlib module: the in-tree
     // `service/app/logging.py` is not on sys.path, so there is no edge — and
     // above all no self-edge.
@@ -2697,14 +2628,14 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
     ]);
   });
 
-  it('never resolves a python import to the importing file', () => {
+  it('never resolves a python import to the importing file', async () => {
     projectRoot = setupTree({
       // No __init__.py anywhere — PEP 420 namespace packages throughout.
       'src/svc/main.py': `import svc.main\nimport helpers\n`,
       'src/svc/helpers.py': `def help(): pass\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/svc/main.py', language: 'python', fileCategory: 'code' },
@@ -2712,7 +2643,6 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
       ],
     });
 
-    expect(result.status).toBe(0);
     // `import svc.main` from `src/svc/main.py` resolves to itself under the
     // `src/` root; a module is never its own import target. `import helpers`
     // is the real sibling edge and must be kept.
@@ -2721,7 +2651,7 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
     ]);
   });
 
-  it('resolves absolute imports against the importers per-service root in multi-service repos', () => {
+  it('resolves absolute imports against the importers per-service root in multi-service repos', async () => {
     // Mirrors microservices-demo: each service ships its own sibling files
     // under src/<service>/, and uses bare `import helpers` to reach them.
     // The probe MUST walk up from the importer's dir (not just probe
@@ -2738,7 +2668,7 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
         `def shout(): pass\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/svc_a/main.py', language: 'python', fileCategory: 'code' },
@@ -2748,7 +2678,6 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
       ],
     });
 
-    expect(result.status).toBe(0);
     // Each service's main.py resolves to its OWN helpers.py — no cross-link.
     expect(result.output.importMap['src/svc_a/main.py']).toEqual([
       'src/svc_a/helpers.py',
@@ -2764,7 +2693,7 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
     );
   });
 
-  it('resolves absolute imports from tests/ across Python src-layout roots (#816)', () => {
+  it('resolves absolute imports from tests/ across Python src-layout roots (#816)', async () => {
     projectRoot = setupTree({
       'pkg/src/mymod/__init__.py': '',
       'pkg/src/mymod/core.py': `def answer():\n    return 42\n`,
@@ -2780,7 +2709,7 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
       'components/src/tests/test_core.py': `from mymod.core import answer\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         'pkg/src/mymod/__init__.py',
@@ -2797,7 +2726,6 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
       ].map(path => ({ path, language: 'python', fileCategory: 'code' })),
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['pkg/src/mymod/other.py']).toEqual([
       'pkg/src/mymod/core.py',
     ]);
@@ -2818,14 +2746,14 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
     ]);
   });
 
-  it('keeps direct ancestor precedence ahead of sibling src/ (#816)', () => {
+  it('keeps direct ancestor precedence ahead of sibling src/ (#816)', async () => {
     projectRoot = setupTree({
       'svc/helper.py': `VALUE = "direct"\n`,
       'svc/src/helper.py': `VALUE = "src"\n`,
       'svc/tests/test_precedence.py': `import helper\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         'svc/helper.py',
@@ -2834,21 +2762,20 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
       ].map(path => ({ path, language: 'python', fileCategory: 'code' })),
     });
 
-    expect(result.status).toBe(0);
     // Direct ancestor `svc/helper.py` wins over sibling `svc/src/helper.py`.
     expect(result.output.importMap['svc/tests/test_precedence.py']).toEqual([
       'svc/helper.py',
     ]);
   });
 
-  it('does not treat a Python package directory named src/ (with __init__.py) as a src-layout root (#816)', () => {
+  it('does not treat a Python package directory named src/ (with __init__.py) as a src-layout root (#816)', async () => {
     projectRoot = setupTree({
       'src/__init__.py': '',
       'src/config.py': `DEBUG = True\n`,
       'tests/test_external.py': `import config\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         'src/__init__.py',
@@ -2857,7 +2784,6 @@ export const pythonTests = () => describe('extract-import-map.mjs — Python res
       ].map(path => ({ path, language: 'python', fileCategory: 'code' })),
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['tests/test_external.py']).toEqual([]);
   });
 });
@@ -2872,7 +2798,7 @@ export const goTests = () => describe('extract-import-map.mjs — Go resolver', 
     }
   });
 
-  it('resolves go imports by stripping the go.mod module prefix', () => {
+  it('resolves go imports by stripping the go.mod module prefix', async () => {
     projectRoot = setupTree({
       'go.mod': `module github.com/foo/bar\n\ngo 1.21\n`,
       'main.go': `package main\n\nimport (\n\t"fmt"\n\t"github.com/foo/bar/util"\n\t"github.com/foo/bar/db"\n)\n\nfunc main() {\n\tfmt.Println(util.Hi())\n\tdb.Connect()\n}\n`,
@@ -2881,7 +2807,7 @@ export const goTests = () => describe('extract-import-map.mjs — Go resolver', 
       'db/db.go': `package db\n\nfunc Connect() {}\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'go.mod', language: 'config', fileCategory: 'config' },
@@ -2892,7 +2818,6 @@ export const goTests = () => describe('extract-import-map.mjs — Go resolver', 
       ],
     });
 
-    expect(result.status).toBe(0);
     // `github.com/foo/bar/util` -> all .go files under util/
     // `github.com/foo/bar/db` -> all .go files under db/
     // `fmt` is stdlib (no module prefix match) -> dropped
@@ -2903,7 +2828,7 @@ export const goTests = () => describe('extract-import-map.mjs — Go resolver', 
     ]);
   });
 
-  it('resolves per-service imports in a multi-go.mod monorepo', () => {
+  it('resolves per-service imports in a multi-go.mod monorepo', async () => {
     // Mirrors Google's microservices-demo layout: every service ships its
     // own go.mod, so the resolver MUST dispatch per-importer to the nearest
     // ancestor module. Imports of a SIBLING module (a's file importing b's
@@ -2922,7 +2847,7 @@ export const goTests = () => describe('extract-import-map.mjs — Go resolver', 
         `package sub\n\nfunc Y() {}\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/a/go.mod', language: 'config', fileCategory: 'config' },
@@ -2934,7 +2859,6 @@ export const goTests = () => describe('extract-import-map.mjs — Go resolver', 
       ],
     });
 
-    expect(result.status).toBe(0);
     // a/main resolves its own a/sub but NOT b/sub (b is external from a's
     // module's perspective — different go.mod).
     expect(result.output.importMap['src/a/main.go']).toEqual([
@@ -2985,7 +2909,7 @@ export const javaTests = () => describe('extract-import-map.mjs — Java resolve
     }
   });
 
-  it('resolves java dotted imports via suffix probe', () => {
+  it('resolves java dotted imports via suffix probe', async () => {
     projectRoot = setupTree({
       'src/main/java/com/example/App.java':
         `package com.example;\n\nimport com.example.foo.Bar;\nimport com.example.util.Helper;\n\npublic class App { }\n`,
@@ -2995,7 +2919,7 @@ export const javaTests = () => describe('extract-import-map.mjs — Java resolve
         `package com.example.util;\n\npublic class Helper { }\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/main/java/com/example/App.java', language: 'java', fileCategory: 'code' },
@@ -3004,14 +2928,13 @@ export const javaTests = () => describe('extract-import-map.mjs — Java resolve
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/main/java/com/example/App.java']).toEqual([
       'src/main/java/com/example/foo/Bar.java',
       'src/main/java/com/example/util/Helper.java',
     ]);
   });
 
-  it('drops java external imports (java.util, etc.)', () => {
+  it('drops java external imports (java.util, etc.)', async () => {
     projectRoot = setupTree({
       'src/x/App.java':
         `package x;\nimport java.util.List;\nimport java.io.IOException;\nimport x.Local;\npublic class App { }\n`,
@@ -3019,7 +2942,7 @@ export const javaTests = () => describe('extract-import-map.mjs — Java resolve
         `package x;\npublic class Local { }\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/x/App.java', language: 'java', fileCategory: 'code' },
@@ -3027,13 +2950,12 @@ export const javaTests = () => describe('extract-import-map.mjs — Java resolve
       ],
     });
 
-    expect(result.status).toBe(0);
     // java.util/java.io are external (no project file matches the suffix);
     // x.Local maps via suffix to src/x/Local.java.
     expect(result.output.importMap['src/x/App.java']).toEqual(['src/x/Local.java']);
   });
 
-  it('resolves static-member and nested-class imports to their enclosing file', () => {
+  it('resolves static-member and nested-class imports to their enclosing file', async () => {
     projectRoot = setupTree({
       'src/main/java/com/example/App.java':
         `package com.example;\n\nimport static com.example.util.Util.helper;\nimport com.example.model.Outer.Inner;\n\npublic class App { }\n`,
@@ -3043,7 +2965,7 @@ export const javaTests = () => describe('extract-import-map.mjs — Java resolve
         `package com.example.model;\n\npublic class Outer { public static class Inner {} }\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/main/java/com/example/App.java', language: 'java', fileCategory: 'code' },
@@ -3052,7 +2974,6 @@ export const javaTests = () => describe('extract-import-map.mjs — Java resolve
       ],
     });
 
-    expect(result.status).toBe(0);
     // `...Util.helper` and `...Outer.Inner` name a member / nested type rather
     // than a file; the dependency belongs to the enclosing top-level class.
     expect([...result.output.importMap['src/main/java/com/example/App.java']].sort()).toEqual([
@@ -3072,7 +2993,7 @@ export const kotlinTests = () => describe('extract-import-map.mjs — Kotlin res
     }
   });
 
-  it('resolves kotlin dotted imports via suffix probe', () => {
+  it('resolves kotlin dotted imports via suffix probe', async () => {
     projectRoot = setupTree({
       'src/main/kotlin/com/example/Main.kt':
         `package com.example\n\nimport com.example.foo.Bar\nimport com.example.util.Helper\n\nfun main() { }\n`,
@@ -3082,7 +3003,7 @@ export const kotlinTests = () => describe('extract-import-map.mjs — Kotlin res
         `package com.example.util\n\nobject Helper\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/main/kotlin/com/example/Main.kt', language: 'kotlin', fileCategory: 'code' },
@@ -3091,7 +3012,6 @@ export const kotlinTests = () => describe('extract-import-map.mjs — Kotlin res
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/main/kotlin/com/example/Main.kt']).toEqual([
       'src/main/kotlin/com/example/foo/Bar.kt',
       'src/main/kotlin/com/example/util/Helper.kt',
@@ -3109,7 +3029,7 @@ export const scalaTests = () => describe('extract-import-map.mjs — Scala resol
     }
   });
 
-  it('resolves plain, selector-list, and package-object imports', () => {
+  it('resolves plain, selector-list, and package-object imports', async () => {
     projectRoot = setupTree({
       'src/main/scala/com/example/Main.scala':
         `package com.example\n\nimport com.example.foo.Bar\nimport com.example.util.{Helper, Other}\nimport com.example.model._\n\nobject Main\n`,
@@ -3137,9 +3057,8 @@ export const scalaTests = () => describe('extract-import-map.mjs — Scala resol
       { path: 'src/main/scala/com/example/model/Order.scala', language: 'scala', fileCategory: 'code' },
     ];
 
-    const result = runScript(projectRoot, { projectRoot, files });
+    const result = await runExtraction(projectRoot, { projectRoot, files });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/main/scala/com/example/Main.scala']).toEqual([
       'src/main/scala/com/example/foo/Bar.scala',
       'src/main/scala/com/example/model/Order.scala',
@@ -3150,7 +3069,7 @@ export const scalaTests = () => describe('extract-import-map.mjs — Scala resol
     ]);
   });
 
-  it('resolves renamed selector imports by original source names', () => {
+  it('resolves renamed selector imports by original source names', async () => {
     projectRoot = setupTree({
       'src/main/scala/com/example/Main.scala':
         `package com.example\n\nimport com.example.util.{Helper => H, Other as O}\n\nobject Main\n`,
@@ -3160,7 +3079,7 @@ export const scalaTests = () => describe('extract-import-map.mjs — Scala resol
         `package com.example.util\n\nobject Other\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/main/scala/com/example/Main.scala', language: 'scala', fileCategory: 'code' },
@@ -3169,14 +3088,13 @@ export const scalaTests = () => describe('extract-import-map.mjs — Scala resol
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/main/scala/com/example/Main.scala']).toEqual([
       'src/main/scala/com/example/util/Helper.scala',
       'src/main/scala/com/example/util/Other.scala',
     ]);
   });
 
-  it('does not add package.scala when a plain import resolves directly', () => {
+  it('does not add package.scala when a plain import resolves directly', async () => {
     projectRoot = setupTree({
       'src/main/scala/com/example/Main.scala':
         `package com.example\n\nimport com.example.pkg.Bar\n\nobject Main\n`,
@@ -3186,7 +3104,7 @@ export const scalaTests = () => describe('extract-import-map.mjs — Scala resol
         `package com.example\n\npackage object pkg { val defaultTimeout = 30 }\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/main/scala/com/example/Main.scala', language: 'scala', fileCategory: 'code' },
@@ -3195,13 +3113,12 @@ export const scalaTests = () => describe('extract-import-map.mjs — Scala resol
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/main/scala/com/example/Main.scala']).toEqual([
       'src/main/scala/com/example/pkg/Bar.scala',
     ]);
   });
 
-  it('resolves imports to .sc Scala script targets', () => {
+  it('resolves imports to .sc Scala script targets', async () => {
     projectRoot = setupTree({
       'src/main/scala/com/example/Main.scala':
         `package com.example\n\nimport com.example.scripts.Task\n\nobject Main\n`,
@@ -3209,7 +3126,7 @@ export const scalaTests = () => describe('extract-import-map.mjs — Scala resol
         `package com.example.scripts\n\nobject Task\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/main/scala/com/example/Main.scala', language: 'scala', fileCategory: 'code' },
@@ -3217,13 +3134,12 @@ export const scalaTests = () => describe('extract-import-map.mjs — Scala resol
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/main/scala/com/example/Main.scala']).toEqual([
       'src/main/scala/com/example/scripts/Task.sc',
     ]);
   });
 
-  it('drops scala external imports (cats.effect, scala.concurrent, etc.)', () => {
+  it('drops scala external imports (cats.effect, scala.concurrent, etc.)', async () => {
     projectRoot = setupTree({
       'src/app/App.scala':
         `package app\n\nimport cats.effect.IO\nimport scala.concurrent.Future\nimport app.Local\n\nobject App\n`,
@@ -3231,7 +3147,7 @@ export const scalaTests = () => describe('extract-import-map.mjs — Scala resol
         `package app\n\nclass Local\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/app/App.scala', language: 'scala', fileCategory: 'code' },
@@ -3239,7 +3155,6 @@ export const scalaTests = () => describe('extract-import-map.mjs — Scala resol
       ],
     });
 
-    expect(result.status).toBe(0);
     // cats.effect/scala.concurrent are external (no project file matches);
     // app.Local maps via suffix to src/app/Local.scala.
     expect(result.output.importMap['src/app/App.scala']).toEqual(['src/app/Local.scala']);
@@ -3256,7 +3171,7 @@ export const csharpTests = () => describe('extract-import-map.mjs — C# resolve
     }
   });
 
-  it('resolves C# dependencies from unambiguous declared type references', () => {
+  it('resolves C# dependencies from unambiguous declared type references', async () => {
     projectRoot = setupTree({
       'Program.cs':
         `using MyApp.Services;\nusing MyApp.Repositories;\n\nnamespace MyApp.Controllers;\npublic class Program(IFooService service) : BaseProgram {\n  private readonly IRepository _repository;\n  public void Run(IRepository repository) { }\n}\n`,
@@ -3270,7 +3185,7 @@ export const csharpTests = () => describe('extract-import-map.mjs — C# resolve
         `namespace MyApp.Services; public class Unused { }\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'Program.cs', language: 'csharp', fileCategory: 'code' },
@@ -3281,7 +3196,6 @@ export const csharpTests = () => describe('extract-import-map.mjs — C# resolve
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['Program.cs']).toEqual([
       'BaseProgram.cs',
       'Repositories/IRepository.cs',
@@ -3290,7 +3204,7 @@ export const csharpTests = () => describe('extract-import-map.mjs — C# resolve
     expect(result.output.importMap['Program.cs']).not.toContain('Services/Unused.cs');
   });
 
-  it('resolves AST type references across declarations, generics, aliases, and local expressions', () => {
+  it('resolves AST type references across declarations, generics, aliases, and local expressions', async () => {
     const sources = {
       'Consumer.cs': `using Models;\nusing Alias = Models.Payload;\nnamespace App;\n[Audit]\npublic class Consumer<T> {\npublic List<Payload> Items { get; set; }\npublic Result Run(Alias value) { var local = new Created(); return default(Result); }\npublic Outer.Inner Nested { get; set; }\npublic T Generic { get; set; }\npublic Choice State { get; set; }\nstring text = "Unrelated /* never */";\n}`,
       'Models.cs': 'namespace Models; public class Payload {} public class Result {} public class Created {} public class Outer { public class Inner {} } public enum Choice { First }',
@@ -3298,12 +3212,11 @@ export const csharpTests = () => describe('extract-import-map.mjs — C# resolve
       'Unrelated.cs': 'namespace Models; public class Unrelated {} public class T {} public class List {}',
     };
     projectRoot = setupTree(sources);
-    const result = runScript(projectRoot, { projectRoot, files: Object.keys(sources).map(path => ({ path, language: 'csharp', fileCategory: 'code' })) });
-    expect(result.status, result.stderr).toBe(0);
+    const result = await runExtraction(projectRoot, { projectRoot, files: Object.keys(sources).map(path => ({ path, language: 'csharp', fileCategory: 'code' })) });
     expect(result.output.importMap['Consumer.cs']).toEqual(['Attributes.cs', 'Models.cs']);
   });
 
-  it('uses the nearest namespace and resolves all parts of a partial declaration', () => {
+  it('uses the nearest namespace and resolves all parts of a partial declaration', async () => {
     const sources = {
       'Consumer.cs': 'using Imported; namespace App.Inner; public class Consumer { public Shared Value { get; set; } public Part Data { get; set; } }',
       'Near.cs': 'namespace App; public class Shared {}',
@@ -3312,12 +3225,11 @@ export const csharpTests = () => describe('extract-import-map.mjs — C# resolve
       'Part2.cs': 'namespace App; public partial class Part {}',
     };
     projectRoot = setupTree(sources);
-    const result = runScript(projectRoot, { projectRoot, files: Object.keys(sources).map(path => ({ path, language: 'csharp', fileCategory: 'code' })) });
-    expect(result.status, result.stderr).toBe(0);
+    const result = await runExtraction(projectRoot, { projectRoot, files: Object.keys(sources).map(path => ({ path, language: 'csharp', fileCategory: 'code' })) });
     expect(result.output.importMap['Consumer.cs']).toEqual(['Near.cs', 'Part1.cs', 'Part2.cs']);
   });
 
-  it('keeps reopened namespace using directives scoped and distinguishes generic arity', () => {
+  it('keeps reopened namespace using directives scoped and distinguishes generic arity', async () => {
     const sources = {
       'Consumer.cs': 'namespace App {\nusing Models;\nclass First { Payload value; }\n}\nnamespace App {\nclass Second { Payload missing; global::Models.Box<global::Models.Payload> box; }\n}',
       'Payload.cs': 'namespace Models; public class Payload {}',
@@ -3327,13 +3239,12 @@ export const csharpTests = () => describe('extract-import-map.mjs — C# resolve
       'Second.cs': 'namespace App { public class Second { Payload missing; } }',
     };
     projectRoot = setupTree(sources);
-    const result = runScript(projectRoot, { projectRoot, files: Object.keys(sources).map(path => ({ path, language: 'csharp', fileCategory: 'code' })) });
-    expect(result.status, result.stderr).toBe(0);
+    const result = await runExtraction(projectRoot, { projectRoot, files: Object.keys(sources).map(path => ({ path, language: 'csharp', fileCategory: 'code' })) });
     expect(result.output.importMap['Consumer.cs']).toEqual(['Generic.cs', 'Hidden.cs', 'Payload.cs']);
     expect(result.output.importMap['Second.cs']).toEqual([]);
   });
 
-  it('does not resolve ordinary C# namespace using directives by fan-out or file probing', () => {
+  it('does not resolve ordinary C# namespace using directives by fan-out or file probing', async () => {
     projectRoot = setupTree({
       'Program.cs':
         `using MyApp.Services;\n\nnamespace MyApp.Controllers;\npublic class Program { }\n`,
@@ -3343,7 +3254,7 @@ export const csharpTests = () => describe('extract-import-map.mjs — C# resolve
         `namespace MyApp.Services; public class Bar { }\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'Program.cs', language: 'csharp', fileCategory: 'code' },
@@ -3352,11 +3263,10 @@ export const csharpTests = () => describe('extract-import-map.mjs — C# resolve
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['Program.cs']).toEqual([]);
   });
 
-  it('skips ambiguous C# type references', () => {
+  it('skips ambiguous C# type references', async () => {
     projectRoot = setupTree({
       'Program.cs':
         `using A;\nusing B;\n\nnamespace App;\npublic class Program(IFoo foo) { }\n`,
@@ -3366,7 +3276,7 @@ export const csharpTests = () => describe('extract-import-map.mjs — C# resolve
         `namespace B; public interface IFoo { }\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'Program.cs', language: 'csharp', fileCategory: 'code' },
@@ -3375,11 +3285,10 @@ export const csharpTests = () => describe('extract-import-map.mjs — C# resolve
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['Program.cs']).toEqual([]);
   });
 
-  it('does not treat C# alias or static using directives as namespace imports', () => {
+  it('does not treat C# alias or static using directives as namespace imports', async () => {
     projectRoot = setupTree({
       'Services/Service.cs':
         `using static System.Math;\nusing Repo = App.Repositories;\n\nnamespace App.Services;\npublic class Service(IRepository repository) { }\n`,
@@ -3387,7 +3296,7 @@ export const csharpTests = () => describe('extract-import-map.mjs — C# resolve
         `namespace App.Repositories; public interface IRepository { }\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'Services/Service.cs', language: 'csharp', fileCategory: 'code' },
@@ -3395,11 +3304,10 @@ export const csharpTests = () => describe('extract-import-map.mjs — C# resolve
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['Services/Service.cs']).toEqual([]);
   });
 
-  it('resolves C# dependencies from using directives inside block namespaces', () => {
+  it('resolves C# dependencies from using directives inside block namespaces', async () => {
     projectRoot = setupTree({
       'Services/Service.cs':
         `namespace App.Services {\n  using App.Repositories;\n  public class Service(IRepository repository) { }\n}\n`,
@@ -3407,7 +3315,7 @@ export const csharpTests = () => describe('extract-import-map.mjs — C# resolve
         `namespace App.Repositories; public interface IRepository { }\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'Services/Service.cs', language: 'csharp', fileCategory: 'code' },
@@ -3415,13 +3323,12 @@ export const csharpTests = () => describe('extract-import-map.mjs — C# resolve
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['Services/Service.cs']).toEqual([
       'Repositories/IRepository.cs',
     ]);
   });
 
-  it('applies C# global using directives across files', () => {
+  it('applies C# global using directives across files', async () => {
     projectRoot = setupTree({
       'GlobalUsings.cs':
         `global using App.Repositories;\nglobal using static System.Math;\n`,
@@ -3431,7 +3338,7 @@ export const csharpTests = () => describe('extract-import-map.mjs — C# resolve
         `namespace App.Repositories; public interface IRepository { }\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'GlobalUsings.cs', language: 'csharp', fileCategory: 'code' },
@@ -3440,13 +3347,12 @@ export const csharpTests = () => describe('extract-import-map.mjs — C# resolve
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['Services/Service.cs']).toEqual([
       'Repositories/IRepository.cs',
     ]);
   });
 
-  it('scopes C# global using directives to their .csproj project', () => {
+  it('scopes C# global using directives to their .csproj project', async () => {
     projectRoot = setupTree({
       'ProjectA/ProjectA.csproj': '<Project Sdk="Microsoft.NET.Sdk" />\n',
       'ProjectA/GlobalUsings.cs':
@@ -3460,7 +3366,7 @@ export const csharpTests = () => describe('extract-import-map.mjs — C# resolve
         `namespace ProjectB.Services;\npublic class Service(IRepository repository) { }\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'ProjectA/ProjectA.csproj', language: 'xml', fileCategory: 'config' },
@@ -3472,7 +3378,6 @@ export const csharpTests = () => describe('extract-import-map.mjs — C# resolve
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['ProjectA/Services/Service.cs']).toEqual([
       'ProjectA/Repositories/IRepository.cs',
     ]);
@@ -3490,7 +3395,7 @@ export const rubyTests = () => describe('extract-import-map.mjs — Ruby resolve
     }
   });
 
-  it('resolves ruby require_relative + require load-path probes', () => {
+  it('resolves ruby require_relative + require load-path probes', async () => {
     projectRoot = setupTree({
       'app/controllers/users_controller.rb':
         `require_relative '../helpers/auth'\nrequire 'shared/logger'\nrequire 'json'\n\nclass UsersController\nend\n`,
@@ -3500,7 +3405,7 @@ export const rubyTests = () => describe('extract-import-map.mjs — Ruby resolve
         `module Shared\n  module Logger\n  end\nend\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'app/controllers/users_controller.rb', language: 'ruby', fileCategory: 'code' },
@@ -3509,7 +3414,6 @@ export const rubyTests = () => describe('extract-import-map.mjs — Ruby resolve
       ],
     });
 
-    expect(result.status).toBe(0);
     // require_relative '../helpers/auth' -> app/helpers/auth.rb
     // require 'shared/logger' -> lib/shared/logger.rb (load-path probe)
     // require 'json' -> external (no project file)
@@ -3530,7 +3434,7 @@ export const phpTests = () => describe('extract-import-map.mjs — PHP resolver'
     }
   });
 
-  it('resolves php use directives via composer.json PSR-4 autoload', () => {
+  it('resolves php use directives via composer.json PSR-4 autoload', async () => {
     projectRoot = setupTree({
       'composer.json': JSON.stringify({
         autoload: {
@@ -3548,7 +3452,7 @@ export const phpTests = () => describe('extract-import-map.mjs — PHP resolver'
         `<?php\nnamespace App\\Util;\nclass Logger { }\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'composer.json', language: 'json', fileCategory: 'config' },
@@ -3558,7 +3462,6 @@ export const phpTests = () => describe('extract-import-map.mjs — PHP resolver'
       ],
     });
 
-    expect(result.status).toBe(0);
     // App\Models\User -> src/Models/User.php (App\ -> src/)
     // App\Util\Logger -> src/Util/Logger.php
     // Symfony\... -> external (no autoload entry)
@@ -3568,7 +3471,7 @@ export const phpTests = () => describe('extract-import-map.mjs — PHP resolver'
     ]);
   });
 
-  it('resolves per-package composer.json PSR-4 without cross-package leakage', () => {
+  it('resolves per-package composer.json PSR-4 without cross-package leakage', async () => {
     // Multi-package Composer layout (think: Symfony or Laravel-style mono
     // with package-scoped autoload). Each package's composer.json declares
     // its own PSR-4 namespace. Cross-package `use` should NOT resolve via
@@ -3591,7 +3494,7 @@ export const phpTests = () => describe('extract-import-map.mjs — PHP resolver'
         `<?php\nnamespace App\\Bar;\nclass Z { }\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'packages/foo/composer.json', language: 'json', fileCategory: 'config' },
@@ -3602,7 +3505,6 @@ export const phpTests = () => describe('extract-import-map.mjs — PHP resolver'
       ],
     });
 
-    expect(result.status).toBe(0);
     // foo/src/X.php resolves App\Foo\Y -> packages/foo/src/Y.php only.
     // The App\Bar\Z `use` is unresolvable from foo's perspective (foo's
     // composer.json has no App\Bar entry).
@@ -3621,7 +3523,7 @@ export const phpTests = () => describe('extract-import-map.mjs — PHP resolver'
   // strict `>` — so even when the empty prefix WAS preserved it could
   // never win. Both fixes are required for this test to pass. Caught by
   // Codex review on PR #204.
-  it('resolves PSR-4 empty-prefix fallback ("": "src/")', () => {
+  it('resolves PSR-4 empty-prefix fallback ("": "src/")', async () => {
     projectRoot = setupTree({
       'composer.json': JSON.stringify({
         autoload: {
@@ -3634,7 +3536,7 @@ export const phpTests = () => describe('extract-import-map.mjs — PHP resolver'
         `<?php\nnamespace Foo;\nclass Baz { }\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'composer.json', language: 'json', fileCategory: 'config' },
@@ -3643,7 +3545,6 @@ export const phpTests = () => describe('extract-import-map.mjs — PHP resolver'
       ],
     });
 
-    expect(result.status).toBe(0);
     // Empty prefix means `Foo\Baz` -> `src/Foo/Baz.php` directly.
     expect(result.output.importMap['src/Foo/Bar.php']).toEqual([
       'src/Foo/Baz.php',
@@ -3661,7 +3562,7 @@ export const rustTests = () => describe('extract-import-map.mjs — Rust resolve
     }
   });
 
-  it('resolves rust use crate:: and mod declarations', () => {
+  it('resolves rust use crate:: and mod declarations', async () => {
     projectRoot = setupTree({
       'Cargo.toml': `[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n`,
       'src/lib.rs':
@@ -3672,7 +3573,7 @@ export const rustTests = () => describe('extract-import-map.mjs — Rust resolve
         `pub fn query() { }\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'Cargo.toml', language: 'toml', fileCategory: 'config' },
@@ -3682,7 +3583,6 @@ export const rustTests = () => describe('extract-import-map.mjs — Rust resolve
       ],
     });
 
-    expect(result.status).toBe(0);
     // `pub mod auth;` and `pub mod db;` declare submodules in the same dir.
     // `use crate::auth::login;` and `use crate::db::query;` resolve via crate src.
     expect(result.output.importMap['src/lib.rs']).toEqual([
@@ -3691,7 +3591,7 @@ export const rustTests = () => describe('extract-import-map.mjs — Rust resolve
     ]);
   });
 
-  it('resolves rust super:: walking up one directory', () => {
+  it('resolves rust super:: walking up one directory', async () => {
     projectRoot = setupTree({
       'Cargo.toml': `[package]\nname = "demo"\nversion = "0.1.0"\n`,
       'src/lib.rs': `pub mod inner;\npub mod sibling;\n`,
@@ -3699,7 +3599,7 @@ export const rustTests = () => describe('extract-import-map.mjs — Rust resolve
       'src/inner/mod.rs': `use super::sibling::hi;\nfn boot() { hi(); }\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'Cargo.toml', language: 'toml', fileCategory: 'config' },
@@ -3709,7 +3609,6 @@ export const rustTests = () => describe('extract-import-map.mjs — Rust resolve
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/inner/mod.rs']).toEqual(['src/sibling.rs']);
   });
 });
@@ -3724,7 +3623,7 @@ export const cppTests = () => describe('extract-import-map.mjs — C/C++ resolve
     }
   });
 
-  it('resolves c/c++ #include probes (relative + include/ + src/)', () => {
+  it('resolves c/c++ #include probes (relative + include/ + src/)', async () => {
     projectRoot = setupTree({
       'src/main.cpp':
         `#include <iostream>\n#include "util.h"\n#include "helpers/log.h"\n\nint main() { return 0; }\n`,
@@ -3734,7 +3633,7 @@ export const cppTests = () => describe('extract-import-map.mjs — C/C++ resolve
         `#pragma once\nvoid log_msg(const char*);\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/main.cpp', language: 'cpp', fileCategory: 'code' },
@@ -3743,7 +3642,6 @@ export const cppTests = () => describe('extract-import-map.mjs — C/C++ resolve
       ],
     });
 
-    expect(result.status).toBe(0);
     // iostream is external; util.h resolves relative to importer dir;
     // helpers/log.h also relative.
     expect(result.output.importMap['src/main.cpp']).toEqual([
@@ -3752,7 +3650,7 @@ export const cppTests = () => describe('extract-import-map.mjs — C/C++ resolve
     ]);
   });
 
-  it('resolves c #include via project-level include/ fallback', () => {
+  it('resolves c #include via project-level include/ fallback', async () => {
     projectRoot = setupTree({
       'src/app.c':
         `#include "config.h"\n#include "shared.h"\n\nint main() { return 0; }\n`,
@@ -3760,7 +3658,7 @@ export const cppTests = () => describe('extract-import-map.mjs — C/C++ resolve
       'src/shared.h': `#pragma once\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'src/app.c', language: 'c', fileCategory: 'code' },
@@ -3769,7 +3667,6 @@ export const cppTests = () => describe('extract-import-map.mjs — C/C++ resolve
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['src/app.c']).toEqual([
       'include/config.h',
       'src/shared.h',
@@ -3787,7 +3684,7 @@ export const swiftTests = () => describe('extract-import-map.mjs — Swift resol
     }
   });
 
-  it('resolves SwiftPM target imports to all files in the imported module', () => {
+  it('resolves SwiftPM target imports to all files in the imported module', async () => {
     projectRoot = setupTree({
       'Sources/App/App.swift': `public struct AppRoot {}\n`,
       'Sources/App/Feature.swift': `public struct Feature {}\n`,
@@ -3797,7 +3694,7 @@ export const swiftTests = () => describe('extract-import-map.mjs — Swift resol
         `final class AppTests: XCTestCase {}\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'Sources/App/App.swift', language: 'swift', fileCategory: 'code' },
@@ -3806,7 +3703,6 @@ export const swiftTests = () => describe('extract-import-map.mjs — Swift resol
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['Tests/AppTests/AppTests.swift']).toEqual([
       'Sources/App/App.swift',
       'Sources/App/Feature.swift',
@@ -3817,7 +3713,7 @@ export const swiftTests = () => describe('extract-import-map.mjs — Swift resol
     expect(result.output.stats.totalEdges).toBe(2);
   }, 10000);
 
-  it('uses Package.swift custom target paths when module name differs from directory name', () => {
+  it('uses Package.swift custom target paths when module name differs from directory name', async () => {
     projectRoot = setupTree({
       'Package.swift':
         `// swift-tools-version: 5.9\n` +
@@ -3833,7 +3729,7 @@ export const swiftTests = () => describe('extract-import-map.mjs — Swift resol
       'Clients/App/main.swift': `import Foundation\nimport Domain\nprint(User.self)\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'Package.swift', language: 'swift', fileCategory: 'code' },
@@ -3842,26 +3738,24 @@ export const swiftTests = () => describe('extract-import-map.mjs — Swift resol
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['Clients/App/main.swift']).toEqual([
       'Core/Model/User.swift',
     ]);
     expect(result.output.importMap['Package.swift']).toEqual([]);
   }, 10000);
 
-  it('drops Swift SDK imports when no project module matches', () => {
+  it('drops Swift SDK imports when no project module matches', async () => {
     projectRoot = setupTree({
       'Sources/App/View.swift': `import SwiftUI\nimport Foundation\nstruct RootView {}\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'Sources/App/View.swift', language: 'swift', fileCategory: 'code' },
       ],
     });
 
-    expect(result.status).toBe(0);
     expect(result.output.importMap['Sources/App/View.swift']).toEqual([]);
     expect(result.output.stats.totalEdges).toBe(0);
   }, 10000);
@@ -3877,7 +3771,7 @@ export const dartTests = () => describe('extract-import-map.mjs — Dart resolve
     }
   });
 
-  it('resolves relative Dart imports against the importer directory', () => {
+  it('resolves relative Dart imports against the importer directory', async () => {
     projectRoot = setupTree({
       'lib/screens/home_screen.dart':
         `import 'dart:async';\n` +
@@ -3891,7 +3785,7 @@ export const dartTests = () => describe('extract-import-map.mjs — Dart resolve
       'lib/app_state.dart': `class AppState {}\n`,
     });
 
-    const result = runScript(projectRoot, {
+    const result = await runExtraction(projectRoot, {
       projectRoot,
       files: [
         { path: 'lib/screens/home_screen.dart', language: 'dart', fileCategory: 'code' },
@@ -3901,7 +3795,6 @@ export const dartTests = () => describe('extract-import-map.mjs — Dart resolve
       ],
     });
 
-    expect(result.status).toBe(0);
     // `dart:` and `package:` URIs are external and stay unresolved.
     expect(result.output.importMap['lib/screens/home_screen.dart']).toEqual([
       'lib/app_state.dart',

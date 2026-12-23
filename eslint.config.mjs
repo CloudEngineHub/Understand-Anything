@@ -18,6 +18,8 @@ export default tseslint.config(
       '**/.copilot-plugin/**',
       '**/.astro/**',
       '.private/**',
+      '.worktrees/**',
+      '.ci/**',
     ],
   },
   eslint.configs.recommended,

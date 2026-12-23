@@ -123,24 +123,24 @@ const sampleGraph: KnowledgeGraph = {
 };
 
 describe("buildChatContext", () => {
-  it("finds relevant nodes for a query", () => {
+  it("finds relevant nodes with one-hop neighbors, layers, and connecting edges", () => {
     const ctx = buildChatContext(sampleGraph, "authentication");
     expect(ctx.relevantNodes.length).toBeGreaterThan(0);
     const nodeNames = ctx.relevantNodes.map((n) => n.name);
     expect(nodeNames).toContain("AuthenticationController");
-  });
-
-  it("includes connected nodes via 1-hop expansion", () => {
-    // Searching for "authentication" should find auth-ctrl directly.
-    // auth-ctrl connects to user-model and auth-middleware via edges,
-    // so those should also appear in relevantNodes.
-    const ctx = buildChatContext(sampleGraph, "authentication");
     const nodeIds = ctx.relevantNodes.map((n) => n.id);
     // auth-ctrl is a direct match
     expect(nodeIds).toContain("auth-ctrl");
     // user-model and auth-middleware are 1-hop connected
     expect(nodeIds).toContain("user-model");
     expect(nodeIds).toContain("auth-middleware");
+    const layerNames = ctx.relevantLayers.map((layer) => layer.name);
+    expect(layerNames).toContain("API Layer");
+    expect(ctx.relevantEdges.length).toBeGreaterThan(0);
+    const hasAuthToUser = ctx.relevantEdges.some(
+      (edge) => edge.source === "auth-ctrl" && edge.target === "user-model",
+    );
+    expect(hasAuthToUser).toBe(true);
   });
 
   it("includes project metadata", () => {
@@ -151,35 +151,15 @@ describe("buildChatContext", () => {
     expect(ctx.frameworks).toEqual(["Express"]);
   });
 
-  it("includes relevant layers containing matched nodes", () => {
-    const ctx = buildChatContext(sampleGraph, "authentication");
-    const layerNames = ctx.relevantLayers.map((l) => l.name);
-    // auth-ctrl is in API Layer
-    expect(layerNames).toContain("API Layer");
-  });
-
-  it("includes relevant edges between relevant nodes", () => {
-    const ctx = buildChatContext(sampleGraph, "authentication");
-    expect(ctx.relevantEdges.length).toBeGreaterThan(0);
-    // Should include the edge from auth-ctrl to user-model
-    const hasAuthToUser = ctx.relevantEdges.some(
-      (e) => e.source === "auth-ctrl" && e.target === "user-model",
-    );
-    expect(hasAuthToUser).toBe(true);
-  });
-
   it("stores the original query", () => {
     const ctx = buildChatContext(sampleGraph, "database pool");
     expect(ctx.query).toBe("database pool");
   });
 
   it("respects maxNodes parameter", () => {
-    const ctx = buildChatContext(sampleGraph, "auth", 1);
-    // With maxNodes=1, only 1 search result (before expansion)
-    // Expansion may add connected nodes, but initial search is limited
-    expect(ctx.relevantNodes.length).toBeGreaterThanOrEqual(1);
-    // Should still be bounded reasonably
-    expect(ctx.relevantNodes.length).toBeLessThanOrEqual(sampleNodes.length);
+    const graph = { ...sampleGraph, edges: [], layers: [] };
+    expect(buildChatContext(graph, "auth").relevantNodes).toHaveLength(2);
+    expect(buildChatContext(graph, "auth", 1).relevantNodes).toHaveLength(1);
   });
 
   it("returns empty relevantNodes for a query with no matches", () => {
@@ -191,46 +171,19 @@ describe("buildChatContext", () => {
 });
 
 describe("formatContextForPrompt", () => {
-  it("produces a string containing node names and summaries", () => {
+  it("formats project context, nodes, relationships, layers, and source metadata", () => {
     const ctx = buildChatContext(sampleGraph, "authentication");
     const formatted = formatContextForPrompt(ctx);
     expect(formatted).toContain("AuthenticationController");
     expect(formatted).toContain("Handles user login, logout, and session management");
-  });
-
-  it("includes project header information", () => {
-    const ctx = buildChatContext(sampleGraph, "authentication");
-    const formatted = formatContextForPrompt(ctx);
     expect(formatted).toContain("test-project");
     expect(formatted).toContain("TypeScript");
     expect(formatted).toContain("Express");
-  });
-
-  it("includes edge/relationship descriptions", () => {
-    const ctx = buildChatContext(sampleGraph, "authentication");
-    const formatted = formatContextForPrompt(ctx);
-    // Should reference the relationship between auth-ctrl and user-model
-    expect(formatted).toContain("AuthenticationController");
     expect(formatted).toContain("UserModel");
     // Edge type or description should appear
     expect(formatted).toContain("depends_on");
-  });
-
-  it("includes layer information when layers are present", () => {
-    const ctx = buildChatContext(sampleGraph, "authentication");
-    const formatted = formatContextForPrompt(ctx);
     expect(formatted).toContain("API Layer");
-  });
-
-  it("includes file paths for nodes that have them", () => {
-    const ctx = buildChatContext(sampleGraph, "authentication");
-    const formatted = formatContextForPrompt(ctx);
     expect(formatted).toContain("src/controllers/auth.ts");
-  });
-
-  it("includes complexity and type information", () => {
-    const ctx = buildChatContext(sampleGraph, "authentication");
-    const formatted = formatContextForPrompt(ctx);
     expect(formatted).toContain("complex");
     expect(formatted).toContain("class");
   });

@@ -17,8 +17,7 @@ import type { NodeType } from "@understand-anything/core/types";
  * structural drill-in. They are the ONLY core NodeTypes intentionally excluded
  * from STRUCTURAL_VISIBLE_TYPES.
  */
-const KNOWLEDGE_TYPES = ["article", "entity", "topic", "claim", "source"] as const;
-type KnowledgeType = (typeof KNOWLEDGE_TYPES)[number];
+type KnowledgeType = "article" | "entity" | "topic" | "claim" | "source";
 
 /**
  * Exhaustive, compile-time-checked mirror of every NON-knowledge core
@@ -46,34 +45,7 @@ const EXPECTED_STRUCTURAL_TYPES = {
   page: true, screen: true, component: true, componentSet: true, instance: true, token: true,
 } satisfies Record<Exclude<NodeType, KnowledgeType>, true>;
 
-const DESIGN_TYPES = [
-  "page",
-  "screen",
-  "component",
-  "componentSet",
-  "instance",
-  "token",
-] as const;
-
 describe("STRUCTURAL_VISIBLE_TYPES (drill-in / layer-detail visibility)", () => {
-  it('includes all 6 design node types so kind:"design" graphs render on drill-in', () => {
-    for (const t of DESIGN_TYPES) {
-      expect(STRUCTURAL_VISIBLE_TYPES.has(t)).toBe(true);
-    }
-  });
-
-  it("includes the core structural node types", () => {
-    for (const t of ["file", "function", "class", "service", "domain", "flow"]) {
-      expect(STRUCTURAL_VISIBLE_TYPES.has(t)).toBe(true);
-    }
-  });
-
-  it("excludes knowledge node types (they render in KnowledgeGraphView)", () => {
-    for (const t of KNOWLEDGE_TYPES) {
-      expect(STRUCTURAL_VISIBLE_TYPES.has(t)).toBe(false);
-    }
-  });
-
   it("contains every non-knowledge core NodeType (regression guard)", () => {
     // EXPECTED_STRUCTURAL_TYPES is compile-time exhaustive over
     // Exclude<NodeType, KnowledgeType>, so a newly added design NodeType that

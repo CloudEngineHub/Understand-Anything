@@ -17,7 +17,7 @@ function installation() {
   const root = mkdtempSync(join(base, 'installation-'));
   roots.push(root);
   const coreDestination = join(root, 'packages/core');
-  for (const path of ['packages/core/src', 'packages/core/scripts', 'packages/core/tsconfig.json', 'packages/core/package.json',
+  for (const path of ['packages/core/src', 'packages/core/dist', 'packages/core/scripts', 'packages/core/tsconfig.json', 'packages/core/package.json',
     'scripts/check-core-build.mjs', 'scripts/lib/core-build.mjs', 'scripts/lib/analysis-runtime.mjs',
     'skills/understand/extract-structure-result.mjs', 'skills/understand/extract-structure.mjs']) {
     const destination = join(root, path);
@@ -37,8 +37,6 @@ function installation() {
   }
   const grammarDirectory = realpathSync(join(coreDestination, 'node_modules/tree-sitter-typescript'));
   expect(relative(root, grammarDirectory).startsWith('..')).toBe(false);
-  const build = spawnSync(process.execPath, [join(coreDestination, 'scripts/build.mjs')], { cwd: root, encoding: 'utf8' });
-  expect(build.status, `${build.stdout}\n${build.stderr}`).toBe(0);
   const project = join(root, 'project');
   mkdirSync(project);
   writeFileSync(join(project, 'main.ts'), 'export function calculate() { return 7; }\n');

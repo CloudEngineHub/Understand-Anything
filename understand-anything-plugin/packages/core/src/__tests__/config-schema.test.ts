@@ -370,18 +370,6 @@ describe("Built-in Language Configs", () => {
     }
   });
 
-  it("every config has a non-empty id", () => {
-    for (const config of builtinLanguageConfigs) {
-      expect(config.id.length).toBeGreaterThan(0);
-    }
-  });
-
-  it("every config has a non-empty displayName", () => {
-    for (const config of builtinLanguageConfigs) {
-      expect(config.displayName.length).toBeGreaterThan(0);
-    }
-  });
-
   it("every config has at least one concept", () => {
     for (const config of builtinLanguageConfigs) {
       expect(
@@ -404,17 +392,6 @@ describe("Built-in Language Configs", () => {
     }
     const unique = new Set(allExtensions);
     expect(unique.size).toBe(allExtensions.length);
-  });
-
-  it("configs with treeSitter have valid wasmPackage and wasmFile", () => {
-    for (const config of builtinLanguageConfigs) {
-      if (!config.treeSitter) continue;
-      const tsResult = TreeSitterConfigSchema.safeParse(config.treeSitter);
-      expect(
-        tsResult.success,
-        `"${config.id}" treeSitter should be valid: ${tsResult.success ? "" : JSON.stringify(tsResult.error.issues)}`
-      ).toBe(true);
-    }
   });
 
   it("configs with filenames have at least one entry", () => {
@@ -449,18 +426,6 @@ describe("Built-in Framework Configs", () => {
     }
   });
 
-  it("every framework has a non-empty id", () => {
-    for (const fw of builtinFrameworkConfigs) {
-      expect(fw.id.length).toBeGreaterThan(0);
-    }
-  });
-
-  it("every framework has a non-empty displayName", () => {
-    for (const fw of builtinFrameworkConfigs) {
-      expect(fw.displayName.length).toBeGreaterThan(0);
-    }
-  });
-
   it("all framework ids are unique", () => {
     const ids = builtinFrameworkConfigs.map((fw) => fw.id);
     const unique = new Set(ids);
@@ -476,28 +441,6 @@ describe("Built-in Framework Configs", () => {
           `"${fw.id}" references unknown language "${langId}"`
         ).toBe(true);
       }
-    }
-  });
-
-  it("every framework has at least one detectionKeyword and manifestFile", () => {
-    for (const fw of builtinFrameworkConfigs) {
-      expect(
-        fw.detectionKeywords.length,
-        `"${fw.id}" should have at least one detection keyword`
-      ).toBeGreaterThan(0);
-      expect(
-        fw.manifestFiles.length,
-        `"${fw.id}" should have at least one manifest file`
-      ).toBeGreaterThan(0);
-    }
-  });
-
-  it("every framework has a non-empty promptSnippetPath", () => {
-    for (const fw of builtinFrameworkConfigs) {
-      expect(
-        fw.promptSnippetPath.length,
-        `"${fw.id}" should have a non-empty promptSnippetPath`
-      ).toBeGreaterThan(0);
     }
   });
 

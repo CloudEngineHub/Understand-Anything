@@ -11,13 +11,20 @@ import { resolveUaDir } from '../../packages/core/dist/persistence/data-director
 import { analyzeFileWithOutcomes, isValidStructuralAnalysis, isValidCallGraph } from '../../skills/understand/extract-structure-result.mjs';
 
 const coreRoot = fileURLToPath(new URL('../../packages/core/', import.meta.url));
-const coreBuild = verifyCoreBuild(coreRoot);
+let coreBuild = verifyCoreBuild(coreRoot);
 const { BLOCK_GRAMMARS } = await import('../../packages/core/dist/plugins/parsers/block-grammars.js');
 const require = createRequire(join(coreRoot, 'package.json'));
 const languages = LanguageRegistry.createDefault();
 const registries = new Map();
 const languageVersions = new Map();
 let analyzerVersion;
+
+export function refreshAnalysisRuntime() {
+  coreBuild = verifyCoreBuild(coreRoot);
+  analyzerVersion = undefined;
+  languageVersions.clear();
+  registries.clear();
+}
 
 function digest(value) {
   return createHash('sha256').update(value).digest('hex');

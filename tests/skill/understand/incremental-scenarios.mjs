@@ -16,16 +16,25 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { findPython, spawnSyncWithTimeout as spawnSync } from '../../helpers/process.mjs';
-import { createProjectFixture } from '../../helpers/project-fixture.mjs';
+import { createAsyncProjectFixture } from '../../helpers/project-fixture.mjs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { stageAnalysisPublication } from '../../../understand-anything-plugin/packages/core/dist/index.js';
+import { stageAnalysisPublication } from '../../../understand-anything-plugin/packages/core/dist/persistence/publication.js';
 import { scanProject } from '../../../understand-anything-plugin/skills/understand/scan-project.mjs';
+import { extractImportMap } from '../../../understand-anything-plugin/skills/understand/extract-import-map.mjs';
+import { prepareIncremental } from '../../../understand-anything-plugin/skills/understand/prepare-incremental.mjs';
+import { finalizeIncremental } from '../../../understand-anything-plugin/skills/understand/finalize-incremental.mjs';
+import { computeBatches } from '../../../understand-anything-plugin/skills/understand/compute-batches.mjs';
+import { prepareStructure } from '../../../understand-anything-plugin/skills/understand/prepare-structure.mjs';
+import { materializeBatch } from '../../../understand-anything-plugin/skills/understand/materialize-batch.mjs';
+import { completeBatch } from '../../../understand-anything-plugin/skills/understand/complete-batch.mjs';
+import { completeIncrementalBatch } from '../../../understand-anything-plugin/skills/understand/analysis-resume.mjs';
+import { createFingerprintRegistry } from '../../../understand-anything-plugin/scripts/lib/fingerprint-runtime.mjs';
+import { buildFingerprintStore } from '../../../understand-anything-plugin/packages/core/dist/fingerprint.js';
+import { saveFingerprints } from '../../../understand-anything-plugin/packages/core/dist/persistence/index.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '../../..');
 const skillDir = join(repoRoot, 'understand-anything-plugin', 'skills', 'understand');
-const importScript = join(skillDir, 'extract-import-map.mjs');
-const fingerprintScript = join(skillDir, 'build-fingerprints.mjs');
 const prepareScript = join(skillDir, 'prepare-incremental.mjs');
 const finalizeScript = join(skillDir, 'finalize-incremental.mjs');
 const mergeScript = join(skillDir, 'merge-batch-graphs.py');
@@ -62,7 +71,7 @@ function commit(root, message, { forcePaths = [] } = {}) {
   return git(root, ['rev-parse', 'HEAD']);
 }
 
-const setupRepository = createProjectFixture('ua-incremental-test-', (root, files) => {
+const setupRepository = createAsyncProjectFixture('ua-incremental-test-', async (root, files) => {
   git(root, ['init', '-b', 'main']);
   git(root, ['config', 'user.email', 'test@example.com']);
   git(root, ['config', 'user.name', 'Test User']);
@@ -72,11 +81,11 @@ const setupRepository = createProjectFixture('ua-incremental-test-', (root, file
   writeProjectFile(root, '.gitignore', '.ua/\n.understand-anything/\n');
   for (const [path, content] of Object.entries(files)) writeProjectFile(root, path, content);
   const baseCommit = commit(root, 'baseline');
-  buildBaseline(root, baseCommit);
+  await buildBaseline(root, baseCommit);
   return { baseCommit };
 });
 
-function buildBaseline(root, baseCommit) {
+async function buildBaseline(root, baseCommit) {
   const intermediate = join(root, '.ua', 'intermediate');
   mkdirSync(intermediate, { recursive: true });
   const rawScanPath = join(intermediate, 'baseline-scan.json');
@@ -90,8 +99,7 @@ function buildBaseline(root, baseCommit) {
     JSON.stringify({ projectRoot: root, files: rawScan.files }),
     'utf-8',
   );
-  run(process.execPath, [importScript, importInput, importOutput], root);
-  const importMap = JSON.parse(readFileSync(importOutput, 'utf-8')).importMap;
+  const { importMap } = await extractImportMap({ projectRoot: root, files: rawScan.files }, importOutput);
   const scan = {
     name: 'fixture',
     description: 'fixture project',
@@ -116,7 +124,10 @@ function buildBaseline(root, baseCommit) {
     }),
     'utf-8',
   );
-  run(process.execPath, [fingerprintScript, fingerprintInput], root);
+  const filePaths = rawScan.files.map(file => file.path);
+  const { registry, structuralFingerprintLanguages } = await createFingerprintRegistry(filePaths);
+  const fingerprints = buildFingerprintStore(root, filePaths, registry, baseCommit, { structuralFingerprintLanguages });
+  saveFingerprints(root, fingerprints);
 
   const nodes = rawScan.files.map(file => ({
     id: `file:${file.path}`,
@@ -175,21 +186,23 @@ function buildBaseline(root, baseCommit) {
   );
 }
 
-function prepare(root, baseCommit, extraArgs = []) {
-  const result = run(process.execPath, [prepareScript, root, baseCommit, ...extraArgs], root);
+async function prepare(root, baseCommit, options) {
+  const result = await prepareIncremental(root, baseCommit, options);
   const intermediate = join(root, '.ua', 'intermediate');
+  const plan = JSON.parse(readFileSync(join(intermediate, 'incremental-plan.json'), 'utf-8'));
+  expect(plan).toEqual(result.plan);
   return {
     result,
-    plan: JSON.parse(readFileSync(join(intermediate, 'incremental-plan.json'), 'utf-8')),
+    plan,
     scan: JSON.parse(readFileSync(join(intermediate, 'scan-result.json'), 'utf-8')),
     changedFiles: JSON.parse(readFileSync(join(intermediate, 'changed-files.json'), 'utf-8')),
   };
 }
 
-function symbolFixture(count = 20, extraFiles = {}) {
+async function symbolFixture(count = 20, extraFiles = {}) {
   const source = methods => `export class Service {\n${methods.map(name => `  ${name}() { return 1; }`).join('\n')}\n}\n`;
   const names = Array.from({ length: count }, (_, i) => `method${i}`);
-  const fixture = setupRepository({
+  const fixture = await setupRepository({
     'src/a.ts': source(names),
     'src/b.ts': 'export const b = 1;\n',
     'src/c.ts': 'export const c = 1;\n',
@@ -226,8 +239,8 @@ afterEach(() => {
 });
 
 export const semanticContextTests = () => describe('incremental outgoing semantic context', () => {
-  it('supplies current target identities without restoring removed documentation and configuration relationships', () => {
-    const fixture = setupRepository({
+  it('supplies current target identities without restoring removed documentation and configuration relationships', async () => {
+    const fixture = await setupRepository({
       'AGENTS.md': '# Instructions\nRead README.md and old.md.\n',
       'README.md': '# Project\nUse AGENTS.md.\n',
       'old.md': '# Obsolete\n',
@@ -261,10 +274,9 @@ export const semanticContextTests = () => describe('incremental outgoing semanti
     writeProjectFile(root, 'settings.json', '{"entry":null}\n');
     unlinkSync(join(root, 'old.md'));
     commit(root, 'update documentation and remove configuration relationship');
-    const { plan } = prepare(root, baseCommit);
+    const { plan } = await prepare(root, baseCommit);
     expect(plan.filesToAnalyze).toEqual(['AGENTS.md', 'settings.json']);
-    run(process.execPath, [join(skillDir, 'compute-batches.mjs'), root,
-      `--changed-files=${join(intermediate, 'changed-files.json')}`], root);
+    await computeBatches(root, { changedFiles: new Set(JSON.parse(readFileSync(join(intermediate, 'changed-files.json'), 'utf8'))) });
     const manifest = JSON.parse(readFileSync(join(intermediate, 'batches.json'), 'utf8'));
     const context = Object.assign({}, ...manifest.batches.map(batch => batch.semanticContext));
     expect(context['AGENTS.md']).toEqual([{
@@ -277,7 +289,7 @@ export const semanticContextTests = () => describe('incremental outgoing semanti
     expect(JSON.stringify(context)).not.toContain('summary');
     const retained = JSON.parse(readFileSync(join(intermediate, 'batch-existing.json'), 'utf8'));
     expect(retained.edges).toEqual([]);
-    run(process.execPath, [join(skillDir, 'prepare-structure.mjs'), root, '1'], root);
+    await prepareStructure(root, { concurrency: 1 });
     for (const batch of manifest.batches) {
       const annotationsPath = join(intermediate, `semantic-${batch.batchIndex}.json`);
       const assigned = new Set(batch.files.map(file => file.path));
@@ -289,10 +301,10 @@ export const semanticContextTests = () => describe('incremental outgoing semanti
         edges: assigned.has('AGENTS.md') ? [{ source: 'document:AGENTS.md', target: context['AGENTS.md'][0].id,
           type: 'related', direction: 'forward', weight: 0.9 }] : [],
       }));
-      run(process.execPath, [join(skillDir, 'materialize-batch.mjs'), root,
+      materializeBatch(root,
         join(intermediate, `structure-${batch.batchIndex}.json`), annotationsPath,
-        join(intermediate, `batch-${batch.batchIndex}.json`)], root);
-      run(process.execPath, [join(skillDir, 'complete-incremental-batch.mjs'), root, String(batch.batchIndex), '1'], root);
+        join(intermediate, `batch-${batch.batchIndex}.json`));
+      completeIncrementalBatch(root, batch.batchIndex, 1);
     }
     run(python, [mergeScript, root], root);
     const assembled = JSON.parse(readFileSync(join(intermediate, 'assembled-graph.json'), 'utf8'));
@@ -304,8 +316,8 @@ export const semanticContextTests = () => describe('incremental outgoing semanti
     expect(assembled.nodes.some(node => node.filePath === 'old.md')).toBe(false);
   });
 
-  it('never offers identities from deleted, ignored, or reanalyzed targets', () => {
-    const fixture = symbolFixture(1, { 'AGENTS.md': '# Instructions\nUse src/a.ts and src/b.ts.\n' });
+  it('never offers identities from deleted, ignored, or reanalyzed targets', async () => {
+    const fixture = await symbolFixture(1, { 'AGENTS.md': '# Instructions\nUse src/a.ts and src/b.ts.\n' });
     const graph = JSON.parse(fixture.persisted()[0]);
     graph.edges.push(...[fixture.methodNodes[0].id, 'file:src/b.ts'].map(target => ({
       source: 'file:AGENTS.md', target, type: 'documents', direction: 'forward', weight: 0.8,
@@ -314,52 +326,56 @@ export const semanticContextTests = () => describe('incremental outgoing semanti
     writeProjectFile(fixture.root, 'AGENTS.md', '# Instructions\nUpdated instructions.\n');
     writeProjectFile(fixture.root, 'src/a.ts', fixture.source(['replacement']));
     commit(fixture.root, 'change referenced target');
-    prepare(fixture.root, fixture.baseCommit, ['--exclude', 'src/b.ts']);
+    await prepare(fixture.root, fixture.baseCommit, { excludePatterns: ['src/b.ts'] });
     expect(fixture.read('incremental-semantic-context.json').candidatesByPath['AGENTS.md']).toEqual([]);
   });
 });
 
-export const checkpointTests = () => describe('durable incremental batch checkpoints', () => {
-  function fixture() {
-    const files = Object.fromEntries(['guides', 'config'].flatMap(directory =>
-      Array.from({ length: 6 }, (_, index) => [`${directory}/${index}.md`, `# ${directory} ${index}\nRelease one instructions.\n`]),
-    ));
-    for (let index = 0; index < 16; index++) files[`stable/${index}.md`] = `# Reference ${index}\nStable documentation.\n`;
-    const result = setupRepository(files);
-    const intermediate = join(result.root, '.ua', 'intermediate');
-    const changed = Object.keys(files).filter(filename => !filename.startsWith('stable/'));
-    for (const filename of changed) writeProjectFile(result.root, filename, files[filename].replace('Release one', 'Release two'));
-    const headCommit = commit(result.root, 'update release instructions');
-    const read = name => JSON.parse(readFileSync(join(intermediate, name), 'utf8'));
-    const write = (name, value) => writeFileSync(join(intermediate, name), JSON.stringify(value));
-    const persisted = () => ['knowledge-graph.json', 'fingerprints.json', 'meta.json']
-      .map(name => readFileSync(join(result.root, '.ua', name), 'utf8'));
-    const prepareAll = (extra = []) => {
-      prepare(result.root, result.baseCommit, extra);
-      run(process.execPath, [join(skillDir, 'compute-batches.mjs'), result.root,
-        `--changed-files=${join(intermediate, 'changed-files.json')}`], result.root);
-      run(process.execPath, [join(skillDir, 'prepare-structure.mjs'), result.root, '1'], result.root);
-      return read('analysis-schedule.json');
-    };
-    const complete = (batchIndex, { receipt = true, full = false } = {}) => {
-      const structure = read(`structure-${batchIndex}.json`);
-      write(`semantic-${batchIndex}.json`, { nodes: structure.results.map(file => ({
-        id: `document:${file.path}`, summary: readFileSync(join(result.root, file.path), 'utf8').split('\n').slice(1).join(' ').trim(),
-        tags: ['release'], complexity: 'simple',
-      })), edges: [] });
-      const output = run(process.execPath, [join(skillDir, 'materialize-batch.mjs'), result.root,
-        join(intermediate, `structure-${batchIndex}.json`), join(intermediate, `semantic-${batchIndex}.json`),
-        join(intermediate, `batch-${batchIndex}.json`)], result.root);
-      if (receipt) run(process.execPath, [join(skillDir, full ? 'complete-batch.mjs' : 'complete-incremental-batch.mjs'), result.root,
-        String(batchIndex), String(JSON.parse(output.stdout).partCount)], result.root);
-    };
-    return { ...result, intermediate, headCommit, read, write, persisted, prepareAll, complete };
-  }
+async function checkpointFixture() {
+  const files = Object.fromEntries(['guides', 'config'].flatMap(directory =>
+    Array.from({ length: 6 }, (_, index) => [`${directory}/${index}.md`, `# ${directory} ${index}\nRelease one instructions.\n`]),
+  ));
+  for (let index = 0; index < 16; index++) files[`stable/${index}.md`] = `# Reference ${index}\nStable documentation.\n`;
+  const result = await setupRepository(files);
+  const intermediate = join(result.root, '.ua', 'intermediate');
+  const changed = Object.keys(files).filter(filename => !filename.startsWith('stable/'));
+  for (const filename of changed) writeProjectFile(result.root, filename, files[filename].replace('Release one', 'Release two'));
+  const headCommit = commit(result.root, 'update release instructions');
+  const read = name => JSON.parse(readFileSync(join(intermediate, name), 'utf8'));
+  const write = (name, value) => writeFileSync(join(intermediate, name), JSON.stringify(value));
+  const persisted = () => ['knowledge-graph.json', 'fingerprints.json', 'meta.json']
+    .map(name => readFileSync(join(result.root, '.ua', name), 'utf8'));
+  const prepareAll = async (options) => {
+    await prepare(result.root, result.baseCommit, options);
+    const manifest = await computeBatches(result.root, { changedFiles: new Set(read('changed-files.json')) });
+    expect(manifest).toEqual(read('batches.json'));
+    await prepareStructure(result.root, { concurrency: 1 });
+    return read('analysis-schedule.json');
+  };
+  const complete = (batchIndex, { receipt = true, full = false } = {}) => {
+    const structure = read(`structure-${batchIndex}.json`);
+    write(`semantic-${batchIndex}.json`, { nodes: structure.results.map(file => ({
+      id: `document:${file.path}`, summary: readFileSync(join(result.root, file.path), 'utf8').split('\n').slice(1).join(' ').trim(),
+      tags: ['release'], complexity: 'simple',
+    })), edges: [] });
+    const output = materializeBatch(result.root,
+      join(intermediate, `structure-${batchIndex}.json`), join(intermediate, `semantic-${batchIndex}.json`),
+      join(intermediate, `batch-${batchIndex}.json`));
+    if (receipt) {
+      if (full) completeBatch(result.root, batchIndex, output.partCount);
+      else completeIncrementalBatch(result.root, batchIndex, output.partCount);
+    }
+  };
+  return { ...result, intermediate, headCommit, read, write, persisted, prepareAll, complete };
+}
 
-  it('resumes verified batches after process interruption and publishes only after all receipts exist', () => {
-    const current = fixture();
+export const checkpointTests = () => describe('durable incremental batch checkpoints', () => {
+  const fixture = checkpointFixture;
+
+  it('resumes verified batches after process interruption and publishes only after all receipts exist', async () => {
+    const current = await fixture();
     const before = current.persisted();
-    const schedule = current.prepareAll();
+    const schedule = await current.prepareAll();
     expect(current.read('incremental-plan.json').action).toBe('ARCHITECTURE_UPDATE');
     expect(schedule.batches).toHaveLength(2);
     const completedIndex = schedule.batches[0].batchIndex;
@@ -376,19 +392,19 @@ export const checkpointTests = () => describe('durable incremental batch checkpo
     expect(incompletePublication.status).not.toBe(0);
     expect(incompletePublication.stderr).toContain('Incremental batches are incomplete');
     expect(current.persisted()).toEqual(before);
-    const resumed = current.prepareAll();
+    const resumed = await current.prepareAll();
     expect(current.read('analysis-run.json').runId).toBe(originalRun.runId);
     expect(resumed.completedBatches.map(batch => batch.batchIndex)).toEqual([completedIndex]);
     expect(resumed.batches).toHaveLength(1);
     expect(resumed.batches[0].batchIndex).not.toBe(completedIndex);
     expect(readFileSync(join(current.intermediate, `batch-${completedIndex}.json`), 'utf8')).toBe(completedBytes);
     current.complete(resumed.batches[0].batchIndex);
-    expect(current.prepareAll().batches).toEqual([]);
+    expect((await current.prepareAll()).batches).toEqual([]);
     expect(current.persisted()).toEqual(before);
     current.write('layers.json', []);
     current.write('tour.json', []);
     run(python, [mergeScript, current.root], current.root);
-    run(process.execPath, [finalizeScript, current.root], current.root);
+    await finalizeIncremental(current.root);
     const [graph, fingerprints, meta] = current.persisted().map(JSON.parse);
     expect(graph.analysis.status).toBe('complete');
     expect(graph.analysis.completedFiles).toHaveLength(28);
@@ -398,19 +414,19 @@ export const checkpointTests = () => describe('durable incremental batch checkpo
       .toMatchObject({ status: 'published', mode: 'incremental', pending: [] });
   }, 90_000);
 
-  it('schedules unreceipted output again without trusting interrupted batch parts', () => {
-    const current = fixture();
-    const schedule = current.prepareAll();
+  it('schedules unreceipted output again without trusting interrupted batch parts', async () => {
+    const current = await fixture();
+    const schedule = await current.prepareAll();
     current.complete(schedule.batches[0].batchIndex, { receipt: false });
-    const resumed = current.prepareAll();
+    const resumed = await current.prepareAll();
     expect(resumed.batches).toHaveLength(2);
     expect(resumed.completedBatches).toEqual([]);
     expect(existsSync(join(current.intermediate, `batch-${schedule.batches[0].batchIndex}.json`))).toBe(false);
   });
 
-  it.each(['changed-output', 'missing-part', 'wrong-run'])('blocks a %s checkpoint without publishing or reporting completion', operation => {
-    const current = fixture();
-    const schedule = current.prepareAll();
+  it.each(['changed-output', 'missing-part', 'wrong-run'])('blocks a %s checkpoint without publishing or reporting completion', async operation => {
+    const current = await fixture();
+    const schedule = await current.prepareAll();
     const batchIndex = schedule.batches[0].batchIndex;
     current.complete(batchIndex);
     const before = current.persisted();
@@ -423,17 +439,17 @@ export const checkpointTests = () => describe('durable incremental batch checkpo
     const resume = spawnSync(process.execPath, [join(skillDir, 'prepare-structure.mjs'), current.root, '1'], { encoding: 'utf8' });
     expect(resume.status).not.toBe(0);
     expect(spawnSync(process.execPath, [join(skillDir, 'analysis-status.mjs'), current.root]).status).not.toBe(0);
-    expect(spawnSync(process.execPath, [finalizeScript, current.root]).status).not.toBe(0);
+    await expect(finalizeIncremental(current.root)).rejects.toThrow();
     expect(current.persisted()).toEqual(before);
   });
 
-  it.each(['source', 'head', 'configuration', 'exclude'])('starts a new run when %s inputs change', kind => {
-    const current = fixture();
-    const schedule = current.prepareAll();
+  it.each(['source', 'head', 'configuration', 'exclude'])('starts a new run when %s inputs change', async kind => {
+    const current = await fixture();
+    const schedule = await current.prepareAll();
     current.complete(schedule.batches[0].batchIndex);
     const before = current.persisted();
     const original = current.read('analysis-run.json').runId;
-    const extra = [];
+    const options = {};
     if (kind === 'source') {
       writeProjectFile(current.root, 'guides/0.md', '# Guide\nRelease three instructions.\n');
       commit(current.root, 'advance release source');
@@ -445,18 +461,18 @@ export const checkpointTests = () => describe('durable incremental batch checkpo
       git(current.root, ['commit', '--allow-empty', '-m', 'advance source revision']);
     } else if (kind === 'configuration') {
       current.write('analysis-config.json', { language: 'zh', semanticPolicy: 'current-source' });
-      extra.push('--analysis-config', join(current.intermediate, 'analysis-config.json'));
-    } else extra.push('--exclude', 'unused-directory/**');
-    const resumed = current.prepareAll(extra);
+      options.configurationPath = join(current.intermediate, 'analysis-config.json');
+    } else options.excludePatterns = ['unused-directory/**'];
+    const resumed = await current.prepareAll(options);
     expect(current.read('analysis-run.json').runId).not.toBe(original);
     expect(resumed.completedBatches).toEqual([]);
     expect(resumed.batches).toHaveLength(2);
     expect(current.persisted()).toEqual(before);
   });
 
-  it('rejects copied completion receipts as resumable work in a different project', () => {
-    const current = fixture();
-    const schedule = current.prepareAll();
+  it('rejects copied completion receipts as resumable work in a different project', async () => {
+    const current = await fixture();
+    const schedule = await current.prepareAll();
     current.complete(schedule.batches[0].batchIndex);
     const copied = mkdtempSync(join(tmpdir(), 'ua-copied-project-'));
     roots.push(copied);
@@ -464,23 +480,27 @@ export const checkpointTests = () => describe('durable incremental batch checkpo
     const resume = spawnSync(process.execPath, [join(skillDir, 'prepare-structure.mjs'), copied, '1'], { encoding: 'utf8' });
     expect(resume.status).not.toBe(0);
     const copiedIntermediate = join(copied, '.ua', 'intermediate');
-    prepare(copied, current.baseCommit);
-    run(process.execPath, [join(skillDir, 'compute-batches.mjs'), copied,
-      `--changed-files=${join(copiedIntermediate, 'changed-files.json')}`], copied);
-    run(process.execPath, [join(skillDir, 'prepare-structure.mjs'), copied, '1'], copied);
+    await prepare(copied, current.baseCommit);
+    await computeBatches(copied, { changedFiles: new Set(JSON.parse(readFileSync(join(copiedIntermediate, 'changed-files.json'), 'utf8'))) });
+    await prepareStructure(copied, { concurrency: 1 });
     const fresh = JSON.parse(readFileSync(join(copiedIntermediate, 'analysis-schedule.json'), 'utf8'));
     expect(fresh.runId).not.toBe(schedule.runId);
     expect(fresh.completedBatches).toEqual([]);
     expect(fresh.batches).toHaveLength(2);
   });
 
-  it('retains verified full-analysis receipts while scheduling only unfinished batches', () => {
-    const current = fixture();
+});
+
+export const fullCheckpointTests = () => describe('durable incremental batch checkpoints', () => {
+  const fixture = checkpointFixture;
+
+  it('retains verified full-analysis receipts while scheduling only unfinished batches', async () => {
+    const current = await fixture();
     expect(JSON.parse(run(process.execPath, [join(skillDir, 'analysis-status.mjs'), current.root], current.root).stdout))
       .toEqual({ status: 'absent', mode: null, runId: null, pending: [], completed: [] });
-    current.prepareAll();
-    run(process.execPath, [join(skillDir, 'compute-batches.mjs'), current.root], current.root);
-    run(process.execPath, [join(skillDir, 'prepare-structure.mjs'), current.root, '1'], current.root);
+    await current.prepareAll();
+    await computeBatches(current.root);
+    await prepareStructure(current.root, { concurrency: 1 });
     const initial = current.read('analysis-schedule.json');
     const finished = initial.batches[0].batchIndex;
     current.complete(finished, { full: true });
@@ -490,8 +510,8 @@ export const checkpointTests = () => describe('durable incremental batch checkpo
     expect(status).toMatchObject({ status: 'active', mode: 'full', runId: initial.runId, completed: [finished] });
     expect(status.pending).toHaveLength(initial.batches.length - 1);
     expect(Object.fromEntries(readdirSync(current.intermediate).map(name => [name, readFileSync(join(current.intermediate, name), 'utf8')]))).toEqual(scratch);
-    run(process.execPath, [join(skillDir, 'compute-batches.mjs'), current.root], current.root);
-    run(process.execPath, [join(skillDir, 'prepare-structure.mjs'), current.root, '1'], current.root);
+    expect(await computeBatches(current.root)).toEqual(current.read('batches.json'));
+    await prepareStructure(current.root, { concurrency: 1 });
     const resumed = current.read('analysis-schedule.json');
     expect(resumed.runId).toBe(initial.runId);
     expect(resumed.completedBatches.map(batch => batch.batchIndex)).toEqual([finished]);
@@ -500,12 +520,12 @@ export const checkpointTests = () => describe('durable incremental batch checkpo
     expect(current.persisted()).toEqual(before);
   }, 90_000);
 
-  it('rejects stale full-analysis inputs through status and merge without publishing', () => {
-    const current = fixture();
+  it('rejects stale full-analysis inputs through status and merge without publishing', async () => {
+    const current = await fixture();
     current.write('analysis-config.json', { outputLanguage: 'en', exclude: [], options: {}, mode: 'full' });
-    current.prepareAll();
-    run(process.execPath, [join(skillDir, 'compute-batches.mjs'), current.root], current.root);
-    run(process.execPath, [join(skillDir, 'prepare-structure.mjs'), current.root, '1'], current.root);
+    await current.prepareAll();
+    await computeBatches(current.root);
+    await prepareStructure(current.root, { concurrency: 1 });
     for (const batch of current.read('analysis-schedule.json').batches) current.complete(batch.batchIndex, { full: true });
     const before = current.persisted();
     current.write('analysis-config.json', { outputLanguage: 'zh', exclude: [], options: {}, mode: 'full' });
@@ -518,10 +538,10 @@ export const checkpointTests = () => describe('durable incremental batch checkpo
     expect(current.persisted()).toEqual(before);
   }, 90_000);
 
-  it('refuses resume after an analysis configuration changes without restarting preparation', () => {
-    const current = fixture();
+  it('refuses resume after an analysis configuration changes without restarting preparation', async () => {
+    const current = await fixture();
     current.write('analysis-config.json', { language: 'en', promptProtocol: 1 });
-    const schedule = current.prepareAll();
+    const schedule = await current.prepareAll();
     current.complete(schedule.batches[0].batchIndex);
     const before = current.persisted();
     current.write('analysis-config.json', { language: 'zh', promptProtocol: 2 });
@@ -529,20 +549,20 @@ export const checkpointTests = () => describe('durable incremental batch checkpo
     expect(resumed.status).not.toBe(0);
     expect(resumed.stderr).toContain('Analysis inputs changed');
     expect(current.persisted()).toEqual(before);
-    const fresh = current.prepareAll();
+    const fresh = await current.prepareAll();
     expect(fresh.runId).not.toBe(schedule.runId);
     expect(fresh.completedBatches).toEqual([]);
     expect(current.read('analysis-run.json').configuration).toEqual({ language: 'zh', promptProtocol: 2 });
   });
 
-  it('invalidates completed work when analyzer prompts, language context, framework context, or helper protocols change', () => {
-    const current = fixture();
-    const schedule = current.prepareAll();
+  it('invalidates completed work when analyzer prompts, language context, framework context, or helper protocols change', async () => {
+    const current = await fixture();
+    const schedule = await current.prepareAll();
     current.complete(schedule.batches[0].batchIndex);
     const installation = mkdtempSync(join(tmpdir(), 'ua-resume-installation-'));
     roots.push(installation);
     const plugin = join(repoRoot, 'understand-anything-plugin');
-    for (const directory of ['skills/understand', 'scripts', 'agents', 'hooks', 'packages/core/src', 'packages/core/scripts']) {
+    for (const directory of ['skills/understand', 'scripts', 'agents', 'hooks', 'packages/core/src', 'packages/core/dist', 'packages/core/scripts']) {
       cpSync(join(plugin, directory), join(installation, directory), { recursive: true });
     }
     cpSync(join(plugin, 'package.json'), join(installation, 'package.json'));
@@ -551,7 +571,8 @@ export const checkpointTests = () => describe('durable incremental batch checkpo
     for (const directory of ['', 'packages/core']) {
       symlinkSync(join(plugin, directory, 'node_modules'), join(installation, directory, 'node_modules'), 'junction');
     }
-    run(process.execPath, [join(installation, 'packages/core/scripts/build.mjs')], installation);
+    expect(run(process.execPath, [join(installation, 'scripts/check-core-build.mjs')], installation).stdout)
+      .toContain('Plugin core build is current.');
     const helper = pathToFileURL(join(installation, 'skills/understand/analysis-resume.mjs')).href;
     const preparation = `import { captureAnalysisIdentity } from ${JSON.stringify(helper)};
       import { readFileSync } from 'node:fs';
@@ -575,54 +596,57 @@ export const checkpointTests = () => describe('durable incremental batch checkpo
   }, 90_000);
 });
 
-export const symbolPublicationTests = () => describe('incremental symbol publication gate', () => {
+export const symbolDeletionTests = () => describe('incremental symbol publication gate', () => {
   it.each([
     ['rb', 'class A\n def run; end\nend\nclass B; end\n', 'class A\n def keep; end\nend\nclass B\n attr_reader :run\nend\n'],
     ['ts', 'class A { run() {} }\nclass B {}\n', 'class A { keep() {} }\nclass B {}\nObject.defineProperty(B.prototype, "run", { value() {} });\n'],
     ['py', 'class A:\n def run(self): pass\nclass B: pass\n', 'class A:\n def keep(self): pass\nclass B: pass\nsetattr(B, "run", lambda self: None)\n'],
-  ])('publishes a genuine deletion while another %s owner installs the same name', (extension, oldSource, newSource) => {
+  ])('publishes a genuine deletion while another %s owner installs the same name', async (extension, oldSource, newSource) => {
     const path = `src/scopes.${extension}`;
-    const f = symbolFixture(2, { [path]: oldSource });
+    const f = await symbolFixture(2, { [path]: oldSource });
     const previous = JSON.parse(f.persisted()[0]);
     const method = { ...f.methodNodes[0], id: `function:${path}:A.run`, name: 'A.run', filePath: path };
     previous.nodes.push(method);
     writeFileSync(join(f.dataDir, 'knowledge-graph.json'), JSON.stringify(previous));
     writeProjectFile(f.root, path, newSource);
     const head = commit(f.root, 'delete one owner method');
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     f.write('batch-1.json', { nodes: [previous.nodes.find(node => node.id === `file:${path}`)], edges: [] });
     run(python, [mergeScript, f.root], f.root);
-    run(process.execPath, [finalizeScript, f.root], f.root);
+    await finalizeIncremental(f.root);
     const [graph, fingerprints, meta] = f.persisted().map(JSON.parse);
     expect(graph.nodes.some(node => node.id === method.id)).toBe(false);
     for (const baseline of [graph.project, fingerprints, meta]) expect(baseline.gitCommitHash).toBe(head);
   });
 
-  it.each(['attr :name', 'attr_writer "run"', 'attr_writer :"run"'])('publishes genuine Ruby reader deletion beside %s and an ordinary attr call', accessor => {
+  it.each(['attr :name', 'attr_writer "run"', 'attr_writer :"run"'])('publishes genuine Ruby reader deletion beside %s and an ordinary attr call', async accessor => {
     const path = 'src/accessor.rb';
-    const f = symbolFixture(2, { [path]: `class A\n def run; end\n ${accessor}\nend\nobj.attr\n` });
+    const f = await symbolFixture(2, { [path]: `class A\n def run; end\n ${accessor}\nend\nobj.attr\n` });
     const previous = JSON.parse(f.persisted()[0]);
     const method = { ...f.methodNodes[0], id: `function:${path}:A.run`, name: 'A.run', filePath: path };
     previous.nodes.push(method);
     writeFileSync(join(f.dataDir, 'knowledge-graph.json'), JSON.stringify(previous));
     writeProjectFile(f.root, path, `class A\n def keep; end\n ${accessor}\nend\nobj.attr\n`);
     const head = commit(f.root, 'delete method beside static accessor');
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     f.write('batch-1.json', { nodes: [previous.nodes.find(node => node.id === `file:${path}`)], edges: [] });
     run(python, [mergeScript, f.root], f.root);
-    run(process.execPath, [finalizeScript, f.root], f.root);
+    await finalizeIncremental(f.root);
     const published = JSON.parse(f.persisted()[0]);
     expect(published.project.gitCommitHash).toBe(head);
     expect(published.nodes.some(node => node.id === method.id)).toBe(false);
   });
 
+});
+
+export const dynamicSymbolPublicationTests = () => describe('incremental symbol publication gate', () => {
   it.each([
     ['rb', 'class A\n def run; end\nend\n', 'class A\n def keep; end\n define_method(("r" + "un").to_sym) { 1 }\nend\n'],
     ['rb', 'class A\n def run; end\nend\n', 'class A\n def keep; end\n attr(("r" + "un").to_sym)\nend\n'],
     ['py', 'class A:\n def run(self): pass\n', 'class A:\n def keep(self): pass\nsetattr(A, "r" + "un", lambda self: None)\n'],
-  ])('blocks publication of omitted runtime-installed %s methods', (extension, oldSource, newSource) => {
+  ])('blocks publication of omitted runtime-installed %s methods', async (extension, oldSource, newSource) => {
     const path = `src/dynamic.${extension}`;
-    const f = symbolFixture(2, { [path]: oldSource });
+    const f = await symbolFixture(2, { [path]: oldSource });
     const previous = JSON.parse(f.persisted()[0]);
     const method = { ...f.methodNodes[0], id: `function:${path}:A.run`, name: 'A.run', filePath: path };
     previous.nodes.push(method);
@@ -630,17 +654,17 @@ export const symbolPublicationTests = () => describe('incremental symbol publica
     writeProjectFile(f.root, path, newSource);
     commit(f.root, 'install method dynamically');
     const before = f.persisted();
-    expect(prepare(f.root, f.baseCommit).plan.filesToReanalyze).toContain(path);
+    expect((await prepare(f.root, f.baseCommit)).plan.filesToReanalyze).toContain(path);
     f.write('batch-1.json', { nodes: [previous.nodes.find(node => node.id === `file:${path}`)], edges: [] });
     expect(spawnSync(python, [mergeScript, f.root]).status).toBe(1);
     expect(f.read('incremental-symbol-report.json').files.find(file => file.filePath === path).missing[0].status).toBe('unknown');
-    expect(spawnSync(process.execPath, [finalizeScript, f.root]).status).toBe(1);
+    await expect(finalizeIncremental(f.root)).rejects.toThrow();
     expect(f.persisted()).toEqual(before);
   });
 
-  it('reanalyzes changed Rust trait identities and blocks publication with unresolved receivers', () => {
+  it('reanalyzes changed Rust trait identities and blocks publication with unresolved receivers', async () => {
     const path = 'src/method.rs';
-    const f = symbolFixture(2, { [path]: 'impl TraitA for A { fn run(&self) {} }\n' });
+    const f = await symbolFixture(2, { [path]: 'impl TraitA for A { fn run(&self) {} }\n' });
     const previous = JSON.parse(f.persisted()[0]);
     const method = { ...f.methodNodes[0], id: `function:${path}:run`, name: 'run', filePath: path, lineRange: [1, 1] };
     previous.nodes.push(method);
@@ -648,12 +672,12 @@ export const symbolPublicationTests = () => describe('incremental symbol publica
     writeProjectFile(f.root, path, 'impl TraitB for B { fn run(&self) {} }\n');
     commit(f.root, 'change trait and receiver');
     const before = f.persisted();
-    const { plan } = prepare(f.root, f.baseCommit);
+    const { plan } = await prepare(f.root, f.baseCommit);
     expect(plan.filesToReanalyze).toContain(path);
     f.write('batch-1.json', { nodes: [previous.nodes.find(node => node.id === `file:${path}`), method], edges: [] });
     expect(spawnSync(python, [mergeScript, f.root]).status).toBe(1);
     expect(f.read('incremental-symbol-report.json').files.find(file => file.filePath === path).missing[0].status).toBe('unknown');
-    expect(spawnSync(process.execPath, [finalizeScript, f.root]).status).toBe(1);
+    await expect(finalizeIncremental(f.root)).rejects.toThrow();
     expect(f.persisted()).toEqual(before);
   });
 
@@ -662,25 +686,28 @@ export const symbolPublicationTests = () => describe('incremental symbol publica
     ['assignment', 'export class Service { method1() {} }; Service.prototype["method" + "0"] = function() {};\n'],
     ['property definition', 'export class Service { method1() {} }; Object.defineProperty(Service.prototype, "method" + "0", { value() {} });\n'],
     ['reflection', 'export class Service { method1() {} }; Reflect.defineProperty(Service.prototype, "method" + "0", { value() {} });\n'],
-  ])('does not publish a missing method whose computed %s still denotes the old symbol', (_label, source) => {
-    const f = symbolFixture(2);
+  ])('does not publish a missing method whose computed %s still denotes the old symbol', async (_label, source) => {
+    const f = await symbolFixture(2);
     const result = new Function(source.replace('export ', '') + '\nreturn Service;')();
     expect(Object.hasOwn(result.prototype, 'method0')).toBe(true);
     writeProjectFile(f.root, 'src/a.ts', source);
     commit(f.root, 'use a computed method name');
     const before = f.persisted();
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     f.write('batch-1.json', { nodes: [f.fileNode, f.classNode, f.methodNodes[1]], edges: [] });
     expect(spawnSync(python, [mergeScript, f.root]).status).toBe(1);
     expect(f.read('incremental-symbol-report.json').files[0].missing[0]).toMatchObject({
       id: f.methodNodes[0].id, status: 'unknown',
     });
-    expect(spawnSync(process.execPath, [finalizeScript, f.root]).status).toBe(1);
+    await expect(finalizeIncremental(f.root)).rejects.toThrow();
     expect(f.persisted()).toEqual(before);
   });
 
-  it('checks generic method identity against source when both graphs omit every class node', () => {
-    const f = symbolFixture(2, { 'src/a.ts': 'export class A { run() {} }\n' });
+});
+
+export const symbolPublicationTests = () => describe('incremental symbol publication gate', () => {
+  it('checks generic method identity against source when both graphs omit every class node', async () => {
+    const f = await symbolFixture(2, { 'src/a.ts': 'export class A { run() {} }\n' });
     const generic = { ...f.methodNodes[0], id: 'function:src/a.ts:run', name: 'run', lineRange: [1, 1] };
     const previous = JSON.parse(f.persisted()[0]);
     previous.nodes = previous.nodes.filter(node => node.filePath !== 'src/a.ts' || node.type === 'file');
@@ -690,21 +717,21 @@ export const symbolPublicationTests = () => describe('incremental symbol publica
     writeProjectFile(f.root, 'src/a.ts', 'export class B { run() {} }\n');
     commit(f.root, 'change owning class');
     const before = f.persisted();
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     f.write('batch-1.json', { nodes: [f.fileNode, generic], edges: [] });
     expect(spawnSync(python, [mergeScript, f.root]).status).toBe(1);
     expect(f.read('incremental-symbol-report.json').files[0].missing[0]).toMatchObject({ id: generic.id, status: 'unknown' });
-    expect(spawnSync(process.execPath, [finalizeScript, f.root]).status).toBe(1);
+    await expect(finalizeIncremental(f.root)).rejects.toThrow();
     expect(f.persisted()).toEqual(before);
   });
 
-  it.each([false, true])('preserves current endpoint meanings when baseline IDs are reused (rename again=%s)', renameAgain => {
+  it.each([false, true])('preserves current endpoint meanings when baseline IDs are reused (rename again=%s)', async renameAgain => {
     const service = names => `export class Service { ${names.map(name => `${name}() { return 1; }`).join(' ')} }\n`;
     const other = 'export class Other { method0() { return 2; } }\n';
     const third = 'export class Third { method0() { return 3; } }\n';
     const a = 'src/a.ts';
     const b = 'src/b.ts';
-    const f = symbolFixture(2, { [a]: service(['method0', 'method1']) + other + third, [b]: service(['method0']) + other });
+    const f = await symbolFixture(2, { [a]: service(['method0', 'method1']) + other + third, [b]: service(['method0']) + other });
     const cls = (filePath, name) => ({ ...f.classNode, id: `class:${filePath}:${name}`, filePath, name });
     const method = (filePath, owner, generic = false) => ({
       ...f.methodNodes[0], filePath,
@@ -727,7 +754,7 @@ export const symbolPublicationTests = () => describe('incremental symbol publica
     writeProjectFile(f.root, a, service([...f.names, 'added']) + other + third);
     writeProjectFile(f.root, b, service(['method0', 'added']) + other);
     commit(f.root, 'change both services');
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     const aServiceRun = method(a, 'Service');
     const bServiceRun = method(b, 'Service');
     const aOtherRun = method(a, 'Other', true);
@@ -754,18 +781,18 @@ export const symbolPublicationTests = () => describe('incremental symbol publica
     }
     for (const batch of retry.batches) {
       f.write(`batch-${batch.batchIndex}.json`, { nodes: repairedNodes, edges: repairedEdges });
-      run(process.execPath, [join(skillDir, 'complete-incremental-batch.mjs'), f.root, String(batch.batchIndex), '1'], f.root);
+      completeIncrementalBatch(f.root, batch.batchIndex, 1);
     }
     run(python, [mergeScript, f.root], f.root);
-    run(process.execPath, [finalizeScript, f.root], f.root);
+    await finalizeIncremental(f.root);
     expect(JSON.parse(f.persisted()[0]).edges.filter(edge => edge.type === 'calls')).toEqual([
       { source: bOtherRun.id, target: restoredOther.id, type: 'calls', direction: 'forward', weight: 0.8 },
     ]);
   });
 
-  it('blocks owner substitution behind an unchanged generic method ID in merge and finalize', () => {
+  it('blocks owner substitution behind an unchanged generic method ID in merge and finalize', async () => {
     const otherSource = 'export class Other { method0() { return 2; } }\n';
-    const f = symbolFixture(2, {
+    const f = await symbolFixture(2, {
       'src/a.ts': 'export class Service { method0() { return 1; } method1() { return 1; } }\n' + otherSource,
     });
     const generic = { ...f.methodNodes[0], id: 'function:src/a.ts:method0', name: 'method0' };
@@ -778,7 +805,7 @@ export const symbolPublicationTests = () => describe('incremental symbol publica
     writeProjectFile(f.root, 'src/a.ts', f.source([...f.names, 'added']) + otherSource);
     commit(f.root, 'add method');
     const before = f.persisted();
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     f.write('batch-1.json', {
       nodes: [f.fileNode, f.classNode, otherClass, generic, f.methodNodes[1]],
       edges: [{ source: otherClass.id, target: generic.id, type: 'contains', direction: 'forward', weight: 1 }],
@@ -787,7 +814,7 @@ export const symbolPublicationTests = () => describe('incremental symbol publica
     expect(f.read('incremental-symbol-report.json').files[0].missing).toContainEqual(expect.objectContaining({
       id: generic.id, name: generic.name, status: 'still-present',
     }));
-    expect(spawnSync(process.execPath, [finalizeScript, f.root]).status).toBe(1);
+    await expect(finalizeIncremental(f.root)).rejects.toThrow();
     expect(f.persisted()).toEqual(before);
   });
 
@@ -795,10 +822,10 @@ export const symbolPublicationTests = () => describe('incremental symbol publica
     ['go', 'Run', 'package p\n', owner => `func (x ${owner}) Run() {}\n`],
     ['rs', 'run', '', owner => `impl ${owner} { fn run(&self) {} }\n`],
     ['cpp', 'run', '', owner => `void ${owner}::run() {}\n`],
-  ])('blocks a substituted %s receiver in merge and finalize when the type is in another file', (extension, name, prefix, method) => {
+  ])('blocks a substituted %s receiver in merge and finalize when the type is in another file', async (extension, name, prefix, method) => {
     const path = `src/method.${extension}`;
     const source = prefix + method('A') + method('B');
-    const f = symbolFixture(2, { [path]: source });
+    const f = await symbolFixture(2, { [path]: source });
     const first = prefix.split('\n').length;
     const generic = { ...f.methodNodes[0], id: `function:${path}:${name}`, name, filePath: path, lineRange: [first, first] };
     const previous = JSON.parse(f.persisted()[0]);
@@ -807,7 +834,7 @@ export const symbolPublicationTests = () => describe('incremental symbol publica
     writeProjectFile(f.root, path, source + method('C'));
     commit(f.root, 'add receiver method');
     const before = f.persisted();
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     expect(f.read('incremental-plan.json').filesToReanalyze).toContain(path);
     f.write('batch-1.json', {
       nodes: [previous.nodes.find(node => node.id === `file:${path}`), { ...generic, lineRange: [first + 1, first + 1] }],
@@ -817,12 +844,12 @@ export const symbolPublicationTests = () => describe('incremental symbol publica
     expect(merged.status, merged.stderr).toBe(1);
     expect(f.read('incremental-symbol-report.json').files.find(file => file.filePath === path).missing)
       .toContainEqual(expect.objectContaining({ id: generic.id, status: 'still-present' }));
-    expect(spawnSync(process.execPath, [finalizeScript, f.root]).status).toBe(1);
+    await expect(finalizeIncremental(f.root)).rejects.toThrow();
     expect(f.persisted()).toEqual(before);
   });
 
-  it('reconciles accepted replacement IDs on the first pass without requiring a retry', () => {
-    const f = symbolFixture(2, { 'src/b.ts': 'export function b() {}\n' });
+  it('reconciles accepted replacement IDs on the first pass without requiring a retry', async () => {
+    const f = await symbolFixture(2, { 'src/b.ts': 'export function b() {}\n' });
     const oldSource = { ...f.methodNodes[0], id: 'func:src/b.ts:b', filePath: 'src/b.ts', name: 'b' };
     const previous = JSON.parse(f.persisted()[0]);
     previous.nodes.push(oldSource);
@@ -830,7 +857,7 @@ export const symbolPublicationTests = () => describe('incremental symbol publica
     writeProjectFile(f.root, 'src/a.ts', f.source([...f.names, 'added']));
     writeProjectFile(f.root, 'src/b.ts', 'export function b(value: number) { return value; }\n');
     commit(f.root, 'add method');
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     const replacements = f.methodNodes.map(node => ({ ...node, id: node.id.replace('Service.', 'Service::') }));
     const newSource = { ...oldSource, id: 'function:src/b.ts:b' };
     const source = newSource.id;
@@ -850,7 +877,7 @@ export const symbolPublicationTests = () => describe('incremental symbol publica
     // The final save gate independently reconciles the same current evidence.
     assembled.edges = assembled.edges.filter(edge => edge.type !== 'calls');
     f.write('assembled-graph.json', assembled);
-    run(process.execPath, [finalizeScript, f.root], f.root);
+    await finalizeIncremental(f.root);
     expect(JSON.parse(f.persisted()[0]).edges.some(edge => edge.source === source
       && edge.target === replacements[1].id && edge.weight === 0.7)).toBe(true);
   });
@@ -858,26 +885,26 @@ export const symbolPublicationTests = () => describe('incremental symbol publica
 });
 
 export const symbolRetryTests = () => describe('incremental symbol publication gate', () => {
-  it('rejects changed analyzer inputs even when all old symbol IDs survive', () => {
-    const f = symbolFixture(2);
+  it('rejects changed analyzer inputs even when all old symbol IDs survive', async () => {
+    const f = await symbolFixture(2);
     writeProjectFile(f.root, 'src/a.ts', f.source([...f.names, 'added']));
     commit(f.root, 'add method');
     const before = f.persisted();
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     writeProjectFile(f.root, 'src/a.ts', f.source([...f.names, 'uncommitted']));
     f.write('batch-0.json', { nodes: [f.fileNode, f.classNode, ...f.methodNodes], edges: [] });
     expect(spawnSync(python, [mergeScript, f.root]).status).toBe(1);
-    expect(spawnSync(process.execPath, [finalizeScript, f.root]).status).toBe(1);
+    await expect(finalizeIncremental(f.root)).rejects.toThrow();
     expect(f.persisted()).toEqual(before);
   });
 
-  it.each([false, true])('uses Git cleanliness for CRLF source when dirty=%s', dirty => {
-    const f = symbolFixture(2);
+  it.each([false, true])('uses Git cleanliness for CRLF source when dirty=%s', async dirty => {
+    const f = await symbolFixture(2);
     writeProjectFile(f.root, '.gitattributes', 'src/a.ts text eol=crlf\n');
     writeProjectFile(f.root, 'src/a.ts', f.source([f.names[0]]).replaceAll('\n', '\r\n'));
     commit(f.root, 'delete method with CRLF checkout');
     const before = f.persisted();
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     if (dirty) writeProjectFile(f.root, 'src/a.ts', f.source([...f.names, 'dirty']).replaceAll('\n', '\r\n'));
     const attributes = { ...f.fileNode, id: 'file:.gitattributes', filePath: '.gitattributes', name: '.gitattributes' };
     f.write('batch-0.json', { nodes: [attributes, f.fileNode, f.classNode, f.methodNodes[0]], edges: [] });
@@ -889,16 +916,15 @@ export const symbolRetryTests = () => describe('incremental symbol publication g
     else expect(f.read('incremental-symbol-report.json').files.find(file => file.filePath === 'src/a.ts').missing[0].status).toBe('deleted');
   });
 
-  it.each(['success', 'failure', 'renamed-ids'])('retries only affected files once, preserves other results, and handles retry %s', outcome => {
-    const f = symbolFixture(2);
+  it.each(['success', 'failure', 'renamed-ids'])('retries only affected files once, preserves other results, and handles retry %s', async outcome => {
+    const f = await symbolFixture(2);
     writeProjectFile(f.root, 'src/a.ts', f.source([...f.names, 'added']));
     writeProjectFile(f.root, 'src/b.ts', 'export function b() { return 2; }\n');
     const head = commit(f.root, 'change two files');
     const before = f.persisted();
-    prepare(f.root, f.baseCommit);
-    run(process.execPath, [join(skillDir, 'compute-batches.mjs'), f.root,
-      `--changed-files=${join(f.intermediate, 'changed-files.json')}`], f.root);
-    run(process.execPath, [join(skillDir, 'prepare-structure.mjs'), f.root], f.root);
+    await prepare(f.root, f.baseCommit);
+    await computeBatches(f.root, { changedFiles: new Set(f.read('changed-files.json')) });
+    await prepareStructure(f.root, { concurrency: 1 });
     const originalRun = f.read('analysis-run.json');
     const initialBatchIndex = f.read('batches.json').batches[0].batchIndex;
     const originalStructure = f.read('structure-1.json');
@@ -922,7 +948,7 @@ export const symbolRetryTests = () => describe('incremental symbol publication g
       { source: otherFunction.id, target: f.methodNodes[1].id, type: 'calls', direction: 'forward', weight: 0.9 },
       { source: initialMethod.id, target: otherFunction.id, type: 'calls', direction: 'forward', weight: 0.5 },
     ] });
-    run(process.execPath, [join(skillDir, 'complete-incremental-batch.mjs'), f.root, String(initialBatchIndex), '2'], f.root);
+    completeIncrementalBatch(f.root, initialBatchIndex, 2);
     expect(spawnSync(python, [mergeScript, f.root]).status).toBe(1);
     expect(f.read('assembled-graph.json').edges.some(edge => edge.target === f.methodNodes[1].id)).toBe(false);
     expect(f.read('incremental-edge-candidates.json').edges).toContainEqual(expect.objectContaining({
@@ -965,8 +991,8 @@ export const symbolRetryTests = () => describe('incremental symbol publication g
       const stale = spawnSync(process.execPath, [materialize, f.root, join(f.intermediate, 'original-structure.json'), semanticPath, outputPath], { encoding: 'utf8' });
       expect(stale.status).not.toBe(0);
       expect(stale.stderr).toContain('different analysis run');
-      run(process.execPath, [materialize, f.root, join(f.intermediate, `structure-${batch.batchIndex}.json`), semanticPath, outputPath], f.root);
-      run(process.execPath, [join(skillDir, 'complete-incremental-batch.mjs'), f.root, String(batch.batchIndex), '1'], f.root);
+      materializeBatch(f.root, join(f.intermediate, `structure-${batch.batchIndex}.json`), semanticPath, outputPath);
+      completeIncrementalBatch(f.root, batch.batchIndex, 1);
     }
     const merged = spawnSync(python, [mergeScript, f.root], { encoding: 'utf8' });
     const finalized = spawnSync(process.execPath, [finalizeScript, f.root], { encoding: 'utf8' });
@@ -989,7 +1015,7 @@ export const symbolRetryTests = () => describe('incremental symbol publication g
         const candidate = f.read('assembled-graph.json');
         candidate.edges = candidate.edges.filter(edge => edge.target !== repairedMethods[0].id);
         f.write('assembled-graph.json', candidate);
-        run(process.execPath, [finalizeScript, f.root], f.root);
+        await finalizeIncremental(f.root);
         expect(JSON.parse(f.persisted()[0]).edges.some(edge => edge.source === otherFunction.id
           && edge.target === repairedMethods[0].id)).toBe(true);
       }
@@ -1000,7 +1026,9 @@ export const symbolRetryTests = () => describe('incremental symbol publication g
       const secondRetry = spawnSync(process.execPath, [retryScript, f.root], { encoding: 'utf8' });
       expect(secondRetry.status).toBe(1);
       expect(secondRetry.stderr).toContain('already used');
-      prepare(f.root, f.baseCommit);
+      await prepare(f.root, f.baseCommit);
+      const resumedManifest = await computeBatches(f.root, { changedFiles: new Set(f.read('changed-files.json')) });
+      expect(resumedManifest).toEqual(f.read('incremental-symbol-retry-batches.json'));
       expect(f.read('incremental-symbol-retry.json').attempt).toBe(1);
       expect(f.read('incremental-symbol-retry.json').inboundEdgeCandidates).toEqual(retry.inboundEdgeCandidates);
       expect(f.read('incremental-symbol-retry.json').currentFiles).toEqual(retry.currentFiles);
@@ -1010,12 +1038,12 @@ export const symbolRetryTests = () => describe('incremental symbol publication g
     }
   }, 90_000);
 
-  it('lists all 19 missing methods and blocks merge and direct finalize without advancing any baseline', () => {
-    const f = symbolFixture();
+  it('lists all 19 missing methods and blocks merge and direct finalize without advancing any baseline', async () => {
+    const f = await symbolFixture();
     writeProjectFile(f.root, 'src/a.ts', f.source([...f.names, 'added']));
     commit(f.root, 'add method');
     const before = f.persisted();
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     f.write('batch-0.json', { nodes: [f.fileNode, f.classNode, f.methodNodes[0]], edges: [] });
     const merge = spawnSync(python, [mergeScript, f.root], { encoding: 'utf8' });
     expect(merge.status).toBe(1);
@@ -1032,11 +1060,11 @@ export const symbolRetryTests = () => describe('incremental symbol publication g
     expect(f.persisted()).toEqual(before);
   });
 
-  it('keeps the original symbol baseline and removes stale complete/split batches on repeated prepare', () => {
-    const f = symbolFixture(2);
+  it('keeps the original symbol baseline and removes stale complete/split batches on repeated prepare', async () => {
+    const f = await symbolFixture(2);
     writeProjectFile(f.root, 'src/a.ts', f.source([...f.names, 'added']));
     const headCommit = commit(f.root, 'add method');
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     const original = f.read('incremental-symbol-baseline.json');
     // Simulate a graph save followed by a failure before fingerprints/meta.
     const graphPath = join(f.dataDir, 'knowledge-graph.json');
@@ -1047,43 +1075,43 @@ export const symbolRetryTests = () => describe('incremental symbol publication g
     for (const name of ['batch-0.json', 'batch-0-part-1.json', 'batch-0-part-2.json']) {
       f.write(name, { nodes: [f.methodNodes[1]], edges: [] });
     }
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     expect(f.read('incremental-symbol-baseline.json')).toEqual(original);
     for (const name of ['batch-0.json', 'batch-0-part-1.json', 'batch-0-part-2.json']) {
       expect(() => f.read(name)).toThrow();
     }
   });
 
-  it('allows a source-confirmed method deletion and does not restore old nodes or edges', () => {
-    const f = symbolFixture(2);
+  it('allows a source-confirmed method deletion and does not restore old nodes or edges', async () => {
+    const f = await symbolFixture(2);
     writeProjectFile(f.root, 'src/a.ts', f.source([f.names[0]]));
     const head = commit(f.root, 'delete method');
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     f.write('batch-0.json', { nodes: [f.fileNode, f.classNode, f.methodNodes[0]], edges: [] });
     run(python, [mergeScript, f.root], f.root);
     expect(f.read('incremental-symbol-report.json').files[0].missing[0].status).toBe('deleted');
-    run(process.execPath, [finalizeScript, f.root], f.root);
+    await finalizeIncremental(f.root);
     const graph = JSON.parse(f.persisted()[0]);
     expect(graph.project.gitCommitHash).toBe(head);
     expect(graph.nodes.some(node => node.id === f.methodNodes[1].id)).toBe(false);
     expect(graph.edges.some(edge => edge.target === f.methodNodes[1].id)).toBe(false);
   });
 
-  it.each(['delete', 'exclude'])('allows an explicit file %s with old symbols', operation => {
-    const f = symbolFixture(2);
+  it.each(['delete', 'exclude'])('allows an explicit file %s with old symbols', async operation => {
+    const f = await symbolFixture(2);
     if (operation === 'delete') {
       unlinkSync(join(f.root, 'src/a.ts'));
       commit(f.root, 'delete file');
     }
-    prepare(f.root, f.baseCommit, operation === 'exclude' ? ['--exclude', 'src/a.ts'] : []);
+    await prepare(f.root, f.baseCommit, { excludePatterns: operation === 'exclude' ? ['src/a.ts'] : [] });
     expect(f.read('incremental-symbol-baseline.json').files).toEqual([]);
     run(python, [mergeScript, f.root], f.root);
-    run(process.execPath, [finalizeScript, f.root], f.root);
+    await finalizeIncremental(f.root);
     expect(JSON.parse(f.persisted()[0]).nodes.some(node => node.filePath === 'src/a.ts')).toBe(false);
   });
 
-  it('uses legacy data directories and refuses a missing or mismatched symbol snapshot', () => {
-    const f = symbolFixture(2);
+  it('uses legacy data directories and refuses a missing or mismatched symbol snapshot', async () => {
+    const f = await symbolFixture(2);
     writeProjectFile(f.root, 'src/a.ts', f.source([...f.names, 'added']));
     commit(f.root, 'add method');
     const legacy = join(f.root, '.understand-anything');
@@ -1100,17 +1128,17 @@ export const symbolRetryTests = () => describe('incremental symbol publication g
     writeFileSync(baselinePath, JSON.stringify(baseline));
     expect(spawnSync(python, [mergeScript, f.root]).status).toBe(1);
     unlinkSync(baselinePath);
-    expect(spawnSync(process.execPath, [finalizeScript, f.root]).status).toBe(1);
+    await expect(finalizeIncremental(f.root)).rejects.toThrow();
   });
 });
 
 export const overloadPublicationTests = () => describe('overload-group publication', () => {
-  it.each(['introduced', 'retained', 'reduced', 'recovered', 'omitted', 'competing'])('checks a real C# source transition: %s', scenario => {
+  it.each(['introduced', 'retained', 'reduced', 'recovered', 'omitted', 'competing'])('checks a real C# source transition: %s', async scenario => {
     const filePath = 'src/Foo.cs';
     const source = members => `public class Foo { ${members.map(member => `public void ${member} {}`).join(' ')} }\n`;
     const before = scenario === 'introduced' ? ['Run(int id)'] : ['Run(int id)', 'Run(string key)'];
     const after = scenario === 'reduced' ? ['Run(int id)', 'Extra()'] : ['Run(int id)', 'Run(string key)', 'Extra()'];
-    const { root, baseCommit } = setupRepository({
+    const { root, baseCommit } = await setupRepository({
       [filePath]: source(before), 'src/Other.cs': 'class Other {}\n', 'src/Third.cs': 'class Third {}\n', 'README.md': '# Fixture\n',
     });
     const graphPath = join(root, '.ua', 'knowledge-graph.json');
@@ -1129,15 +1157,15 @@ export const overloadPublicationTests = () => describe('overload-group publicati
     writeFileSync(graphPath, JSON.stringify(previous));
     writeProjectFile(root, filePath, source(after));
     const head = commit(root, 'change overload declarations');
-    const { plan } = prepare(root, baseCommit);
+    const { plan } = await prepare(root, baseCommit);
     expect(plan.filesToReanalyze).toEqual([filePath]);
     const intermediate = join(root, '.ua', 'intermediate');
     if (scenario === 'recovered') {
       run(process.execPath, [join(skillDir, 'record-incremental-failure.mjs'), root, 'file-analysis', 'Analysis did not complete', filePath], root);
       run(python, [mergeScript, root], root);
-      run(process.execPath, [finalizeScript, root], root);
+      await finalizeIncremental(root);
       expect(JSON.parse(readFileSync(graphPath, 'utf8')).analysis.status).toBe('partial');
-      const recovery = prepare(root, head);
+      const recovery = await prepare(root, head);
       expect(recovery.plan.filesToAnalyze).toEqual([filePath, 'src/Other.cs']);
       expect(JSON.parse(readFileSync(join(intermediate, 'incremental-symbol-baseline.json'), 'utf8')).files[0].sourceCommit).toBe(baseCommit);
     }
@@ -1155,14 +1183,14 @@ export const overloadPublicationTests = () => describe('overload-group publicati
     }));
     if (scenario === 'omitted' || scenario === 'competing') {
       expect(spawnSync(python, [mergeScript, root], { encoding: 'utf8' }).status).not.toBe(0);
-      expect(spawnSync(process.execPath, [finalizeScript, root], { encoding: 'utf8' }).status).not.toBe(0);
+      await expect(finalizeIncremental(root)).rejects.toThrow();
       expect(JSON.parse(readFileSync(graphPath, 'utf8'))).toEqual(previous);
     } else {
       run(python, [mergeScript, root], root);
       const report = JSON.parse(readFileSync(join(intermediate, 'incremental-symbol-report.json'), 'utf8'));
       expect(report.ok).toBe(true);
       expect(report.files[0].replacements).toEqual([{ oldId: original.id, newId: next.id }]);
-      run(process.execPath, [finalizeScript, root], root);
+      await finalizeIncremental(root);
       const published = JSON.parse(readFileSync(graphPath, 'utf8'));
       expect(published.project.gitCommitHash).toBe(head);
       expect(published.nodes).toContainEqual(expect.objectContaining({ id: next.id }));
@@ -1178,8 +1206,8 @@ export const inboundEdgeTests = () => describe('edges from unchanged files into 
 
   // Only src/a.ts changes below. src/b.ts and README.md keep their old
   // analysis, so no analyzer re-emits their edges into src/a.ts.
-  function inboundFixture(aSource, aSymbols) {
-    const fixture = setupRepository({
+  async function inboundFixture(aSource, aSymbols) {
+    const fixture = await setupRepository({
       'src/a.ts': aSource,
       'src/b.ts': "import { parse } from './a';\nexport function run(text: string) { return parse(text); }\n",
       'src/c.ts': 'export const c = 1;\n',
@@ -1218,11 +1246,11 @@ export const inboundEdgeTests = () => describe('edges from unchanged files into 
     };
   }
 
-  it('keeps calls and documents edges from unchanged files after the target file is reanalyzed', () => {
-    const f = inboundFixture(parseSource, [['function:src/a.ts:parse', 'parse']]);
+  it('keeps calls and documents edges from unchanged files after the target file is reanalyzed', async () => {
+    const f = await inboundFixture(parseSource, [['function:src/a.ts:parse', 'parse']]);
     writeProjectFile(f.root, 'src/a.ts', `${parseSource}export function format(text: string) { return text; }\n`);
     const head = commit(f.root, 'add format');
-    const { plan } = prepare(f.root, f.baseCommit);
+    const { plan } = await prepare(f.root, f.baseCommit);
     expect(plan.action).toBe('PARTIAL_UPDATE');
     expect(plan.filesToReanalyze).toEqual(['src/a.ts']);
 
@@ -1233,7 +1261,7 @@ export const inboundEdgeTests = () => describe('edges from unchanged files into 
       edges: [parse, format].map(node => f.edge(f.fileNode.id, node.id, 'contains')),
     });
     run(python, [mergeScript, f.root], f.root);
-    run(process.execPath, [finalizeScript, f.root], f.root);
+    await finalizeIncremental(f.root);
 
     const graph = f.published();
     expect(graph.project.gitCommitHash).toBe(head);
@@ -1253,14 +1281,14 @@ export const inboundEdgeTests = () => describe('edges from unchanged files into 
     ]);
   });
 
-  it('retargets inbound edges to replacement IDs and drops those into deleted symbols', () => {
-    const f = inboundFixture(`${parseSource}export function legacy() { return 1; }\n`, [
+  it('retargets inbound edges to replacement IDs and drops those into deleted symbols', async () => {
+    const f = await inboundFixture(`${parseSource}export function legacy() { return 1; }\n`, [
       ['func:src/a.ts:parse', 'parse'],
       ['function:src/a.ts:legacy', 'legacy'],
     ]);
     writeProjectFile(f.root, 'src/a.ts', parseSource);
     const head = commit(f.root, 'delete legacy');
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     const parse = f.symbol('function:src/a.ts:parse', 'parse', 'src/a.ts');
     // The current analysis restates one inbound edge; the old copy must not override it.
     const restated = { ...f.edge('document:README.md', f.fileNode.id, 'documents'), weight: 0.5 };
@@ -1283,7 +1311,7 @@ export const inboundEdgeTests = () => describe('edges from unchanged files into 
       source: f.runNode.id, target: parse.id, type: 'calls',
     }));
 
-    run(process.execPath, [finalizeScript, f.root], f.root);
+    await finalizeIncremental(f.root);
     const graph = f.published();
     expect(graph.project.gitCommitHash).toBe(head);
     expect(graph.edges.filter(edge => edge.source === f.runNode.id && edge.type === 'calls')
@@ -1291,8 +1319,8 @@ export const inboundEdgeTests = () => describe('edges from unchanged files into 
     expect(graph.edges.filter(edge => edge.type === 'documents')).toEqual([restated]);
   });
 
-  it('reconciles retained module and concept edges without source file paths', () => {
-    const fixture = inboundFixture(`${parseSource}export function legacy() { return 1; }\n`, [
+  it('reconciles retained module and concept edges without source file paths', async () => {
+    const fixture = await inboundFixture(`${parseSource}export function legacy() { return 1; }\n`, [
       ['func:src/a.ts:parse', 'parse'],
       ['function:src/a.ts:legacy', 'legacy'],
     ]);
@@ -1310,7 +1338,7 @@ export const inboundEdgeTests = () => describe('edges from unchanged files into 
     writeFileSync(join(fixture.root, '.ua', 'knowledge-graph.json'), JSON.stringify(previous));
     writeProjectFile(fixture.root, 'src/a.ts', parseSource);
     const head = commit(fixture.root, 'remove legacy parser');
-    const { plan } = prepare(fixture.root, fixture.baseCommit);
+    const { plan } = await prepare(fixture.root, fixture.baseCommit);
     expect(plan.filesToReanalyze).toEqual(['src/a.ts']);
     const baseline = fixture.read('incremental-symbol-baseline.json').files[0];
     expect(baseline.inboundEdges).toEqual(expect.arrayContaining(inbound));
@@ -1323,7 +1351,7 @@ export const inboundEdgeTests = () => describe('edges from unchanged files into 
       edges: [fixture.edge(service.id, parse.id, 'contains')],
     });
     run(python, [mergeScript, fixture.root], fixture.root);
-    run(process.execPath, [finalizeScript, fixture.root], fixture.root);
+    await finalizeIncremental(fixture.root);
 
     const graph = fixture.published();
     expect(graph.project.gitCommitHash).toBe(head);
@@ -1335,26 +1363,26 @@ export const inboundEdgeTests = () => describe('edges from unchanged files into 
     });
   });
 
-  it('retargets whole-file inbound edges when analysis changes the file node category', () => {
-    const f = inboundFixture(parseSource, [['function:src/a.ts:parse', 'parse']]);
+  it('retargets whole-file inbound edges when analysis changes the file node category', async () => {
+    const f = await inboundFixture(parseSource, [['function:src/a.ts:parse', 'parse']]);
     writeProjectFile(f.root, 'src/a.ts', `${parseSource}export function format() { return ''; }\n`);
     commit(f.root, 'extend service');
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     const service = { ...f.fileNode, id: 'service:src/a.ts', type: 'service' };
     const parse = f.symbol('function:src/a.ts:parse', 'parse', 'src/a.ts');
     f.write('batch-1.json', { nodes: [service, parse], edges: [f.edge(service.id, parse.id, 'contains')] });
     run(python, [mergeScript, f.root], f.root);
     expect(f.read('assembled-graph.json').edges).toContainEqual(f.edge('document:README.md', service.id, 'documents'));
-    run(process.execPath, [finalizeScript, f.root], f.root);
+    await finalizeIncremental(f.root);
     expect(f.published().edges).toContainEqual(f.edge('document:README.md', service.id, 'documents'));
     expect(f.published().edges.some(edge => edge.target === f.fileNode.id)).toBe(false);
   });
 
-  it('does not guess among competing whole-file replacements', () => {
-    const f = inboundFixture(parseSource, [['function:src/a.ts:parse', 'parse']]);
+  it('does not guess among competing whole-file replacements', async () => {
+    const f = await inboundFixture(parseSource, [['function:src/a.ts:parse', 'parse']]);
     writeProjectFile(f.root, 'src/a.ts', `${parseSource}export function format() { return ''; }\n`);
     commit(f.root, 'extend service');
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     const service = { ...f.fileNode, id: 'service:src/a.ts', type: 'service' };
     const resource = { ...f.fileNode, id: 'resource:src/a.ts', type: 'resource' };
     const parse = f.symbol('function:src/a.ts:parse', 'parse', 'src/a.ts');
@@ -1363,18 +1391,18 @@ export const inboundEdgeTests = () => describe('edges from unchanged files into 
     expect(f.read('incremental-symbol-report.json').droppedInboundEdges).toContainEqual({
       source: 'document:README.md', target: f.fileNode.id, type: 'documents',
     });
-    run(process.execPath, [finalizeScript, f.root], f.root);
+    await finalizeIncremental(f.root);
     expect(f.published().edges.some(edge => edge.type === 'documents')).toBe(false);
     expect(f.published().edges).toContainEqual(f.edge(f.runNode.id, parse.id, 'calls'));
   });
 
-  it('keeps saved inbound edges through a directed symbol retry and repeated validation', () => {
-    const f = inboundFixture(parseSource, [['function:src/a.ts:parse', 'parse']]);
+  it('keeps saved inbound edges through a directed symbol retry and repeated validation', async () => {
+    const f = await inboundFixture(parseSource, [['function:src/a.ts:parse', 'parse']]);
     writeProjectFile(f.root, 'src/a.ts', `${parseSource}export function format() { return ''; }\n`);
     commit(f.root, 'extend parser');
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     const baseline = f.read('incremental-symbol-baseline.json');
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     expect(f.read('incremental-symbol-baseline.json')).toEqual(baseline);
     f.write('batch-1.json', { nodes: [f.fileNode], edges: [] });
     expect(spawnSync(python, [mergeScript, f.root], { encoding: 'utf8' }).status).not.toBe(0);
@@ -1382,23 +1410,23 @@ export const inboundEdgeTests = () => describe('edges from unchanged files into 
     const parse = f.symbol('function:src/a.ts:parse', 'parse', 'src/a.ts');
     for (const batch of f.read('incremental-symbol-retry.json').batches) {
       f.write(`batch-${batch.batchIndex}.json`, { nodes: [f.fileNode, parse], edges: [f.edge(f.fileNode.id, parse.id, 'contains')] });
-      run(process.execPath, [join(skillDir, 'complete-incremental-batch.mjs'), f.root, String(batch.batchIndex), '1'], f.root);
+      completeIncrementalBatch(f.root, batch.batchIndex, 1);
     }
     run(python, [mergeScript, f.root], f.root);
     run(process.execPath, [join(skillDir, 'validate-incremental-symbols.mjs'), f.root], f.root);
-    run(process.execPath, [finalizeScript, f.root], f.root);
+    await finalizeIncremental(f.root);
     expect(f.published().edges.filter(edge => edge.source === f.runNode.id && edge.type === 'calls'))
       .toEqual([f.edge(f.runNode.id, parse.id, 'calls')]);
     expect(f.published().edges.filter(edge => edge.type === 'documents'))
       .toEqual([f.edge('document:README.md', f.fileNode.id, 'documents')]);
   });
 
-  it('preserves every direction when a reanalyzed source emits current inbound relationships', () => {
-    const f = inboundFixture(parseSource, [['function:src/a.ts:parse', 'parse']]);
+  it('preserves every direction when a reanalyzed source emits current inbound relationships', async () => {
+    const f = await inboundFixture(parseSource, [['function:src/a.ts:parse', 'parse']]);
     writeProjectFile(f.root, 'src/a.ts', `${parseSource}export function format() { return ''; }\n`);
     writeProjectFile(f.root, 'src/b.ts', "import { parse } from './a';\nexport function run(text: string) { return parse(text.trim()); }\n");
     commit(f.root, 'update both relationship endpoints');
-    const { plan } = prepare(f.root, f.baseCommit);
+    const { plan } = await prepare(f.root, f.baseCommit);
     expect(plan.filesToReanalyze).toEqual(['src/a.ts', 'src/b.ts']);
     const parse = f.symbol('function:src/a.ts:parse', 'parse', 'src/a.ts');
     const format = f.symbol('function:src/a.ts:format', 'format', 'src/a.ts');
@@ -1416,16 +1444,16 @@ export const inboundEdgeTests = () => describe('edges from unchanged files into 
     });
     run(python, [mergeScript, f.root], f.root);
     expect(f.read('assembled-graph.json').edges.filter(edge => edge.type === 'calls')).toEqual(current);
-    run(process.execPath, [finalizeScript, f.root], f.root);
+    await finalizeIncremental(f.root);
     expect(f.published().edges.filter(edge => edge.type === 'calls')).toEqual(current);
   });
 
-  it('does not restore old inbound edges from sources that are also reanalyzed', () => {
-    const f = inboundFixture(parseSource, [['function:src/a.ts:parse', 'parse']]);
+  it('does not restore old inbound edges from sources that are also reanalyzed', async () => {
+    const f = await inboundFixture(parseSource, [['function:src/a.ts:parse', 'parse']]);
     writeProjectFile(f.root, 'src/a.ts', `${parseSource}export function format() { return ''; }\n`);
     writeProjectFile(f.root, 'src/b.ts', 'export function run(text: string) { return text; }\nexport function extra() {}\n');
     commit(f.root, 'remove old caller dependency');
-    const { plan } = prepare(f.root, f.baseCommit);
+    const { plan } = await prepare(f.root, f.baseCommit);
     expect(plan.filesToReanalyze).toEqual(['src/a.ts', 'src/b.ts']);
     expect(f.read('incremental-symbol-baseline.json').files.find(file => file.filePath === 'src/a.ts').inboundEdges)
       .toEqual([f.edge('document:README.md', f.fileNode.id, 'documents')]);
@@ -1438,13 +1466,13 @@ export const inboundEdgeTests = () => describe('edges from unchanged files into 
     if (plan.rerunArchitecture) f.write('layers.json', { layers: f.published().layers });
     if (plan.rerunTour) f.write('tour.json', []);
     run(python, [mergeScript, f.root], f.root);
-    run(process.execPath, [finalizeScript, f.root], f.root);
+    await finalizeIncremental(f.root);
     expect(f.published().edges.some(edge => edge.source === f.runNode.id && edge.type === 'calls')).toBe(false);
   });
 
-  it('follows an accepted replacement when the old target ID now names another symbol', () => {
+  it('follows an accepted replacement when the old target ID now names another symbol', async () => {
     const classSource = 'export class Parser { parse(text: string) { return text.trim(); } }\n';
-    const f = inboundFixture(classSource, [['function:src/a.ts:parse', 'Parser.parse']]);
+    const f = await inboundFixture(classSource, [['function:src/a.ts:parse', 'Parser.parse']]);
     const parserClass = { ...f.symbol('class:src/a.ts:Parser', 'Parser', 'src/a.ts'), type: 'class' };
     const previous = f.published();
     previous.nodes.push(parserClass);
@@ -1452,7 +1480,7 @@ export const inboundEdgeTests = () => describe('edges from unchanged files into 
     writeFileSync(join(f.root, '.ua', 'knowledge-graph.json'), JSON.stringify(previous));
     writeProjectFile(f.root, 'src/a.ts', `${classSource}${parseSource}`);
     commit(f.root, 'add a free parse function');
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     // The method moves to a new ID and a new free function takes its old one.
     const method = f.symbol('function:src/a.ts:Parser.parse', 'Parser.parse', 'src/a.ts');
     const free = f.symbol('function:src/a.ts:parse', 'parse', 'src/a.ts');
@@ -1468,15 +1496,15 @@ export const inboundEdgeTests = () => describe('edges from unchanged files into 
     expect(f.read('incremental-symbol-report.json').idReplacements)
       .toContainEqual({ oldId: 'function:src/a.ts:parse', newId: method.id });
 
-    run(process.execPath, [finalizeScript, f.root], f.root);
+    await finalizeIncremental(f.root);
     expect(f.published().edges.filter(edge => edge.source === f.runNode.id && edge.type === 'calls')
       .map(edge => edge.target)).toEqual([method.id]);
   });
 });
 
-export const recoveryTests = () => describe('prepare-incremental.mjs', () => {
-  it.each(['namespace', 'project-reference', 'delete', 'rename', 'documentation'])('refreshes complete C# namespace metadata after a %s update', operation => {
-    const { root, baseCommit } = setupRepository({
+export const namespaceRecoveryTests = () => describe('prepare-incremental.mjs', () => {
+  it.each(['namespace', 'project-reference', 'delete', 'rename', 'documentation'])('refreshes complete C# namespace metadata after a %s update', async operation => {
+    const { root, baseCommit } = await setupRepository({
       'App/App.csproj': '<Project><ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup></Project>',
       'App/Consumer.cs': 'using Shared; public class Consumer { private Provider value; }\n',
       'Lib/Lib.csproj': '<Project />',
@@ -1486,7 +1514,7 @@ export const recoveryTests = () => describe('prepare-incremental.mjs', () => {
       'stable/b.ts': 'export const value = 2;\n',
       'stable/c.ts': 'export const value = 3;\n',
     });
-    const initial = prepare(root, baseCommit).scan;
+    const initial = (await prepare(root, baseCommit)).scan;
     const [namespaceId] = Object.entries(initial.csharpNamespaces).find(([, namespace]) => namespace.name === 'Shared');
     expect(initial.csharpNamespaces[namespaceId]).toEqual({
       name: 'Shared', projectPath: 'Lib/Lib.csproj', declaringFiles: ['Lib/Provider.cs'],
@@ -1498,7 +1526,7 @@ export const recoveryTests = () => describe('prepare-incremental.mjs', () => {
     else if (operation === 'rename') renameSync(join(root, 'Lib/Provider.cs'), join(root, 'Lib/Renamed.cs'));
     else writeProjectFile(root, 'README.md', '# Application\nRelease two.\n');
     commit(root, `change ${operation}`);
-    const { plan, scan } = prepare(root, baseCommit);
+    const { plan, scan } = await prepare(root, baseCommit);
     expect(Object.keys(scan.namespaceImportMap).sort()).toEqual(scan.files.map(file => file.path).sort());
     if (operation === 'documentation') {
       expect(plan.importMapRefreshPaths).toEqual(['README.md']);
@@ -1518,27 +1546,30 @@ export const recoveryTests = () => describe('prepare-incremental.mjs', () => {
     }
   }, 90_000);
 
-  it.each(['architecture', 'tour'])('dispatches a pending %s phase alongside a new source edit', stage => {
-    const f = symbolFixture(2);
+});
+
+export const recoveryTests = () => describe('prepare-incremental.mjs', () => {
+  it.each(['architecture', 'tour'])('dispatches a pending %s phase alongside a new source edit', async stage => {
+    const f = await symbolFixture(2);
     const graph = JSON.parse(f.persisted()[0]);
     const paths = graph.nodes.filter(node => node.type === 'file').map(node => node.filePath);
     graph.analysis = { version: 1, runId: 'phase-failure', status: 'partial', expectedFiles: paths, completedFiles: paths, failures: [{ stage, message: 'Agent timed out' }] };
     writeFileSync(join(f.dataDir, 'knowledge-graph.json'), JSON.stringify(graph));
     writeProjectFile(f.root, 'src/b.ts', 'export const b = 2;\n');
     commit(f.root, 'edit another source');
-    const { plan } = prepare(f.root, f.baseCommit);
+    const { plan } = await prepare(f.root, f.baseCommit);
     expect(plan.action).toBe('ARCHITECTURE_UPDATE');
     expect(plan.rerunArchitecture).toBe(stage === 'architecture');
     expect(plan.rerunTour).toBe(stage === 'tour');
     f.write('batch-1.json', { nodes: [graph.nodes.find(node => node.id === 'file:src/b.ts')], edges: [] });
     run(python, [mergeScript, f.root], f.root);
     f.write(stage === 'architecture' ? 'layers.json' : 'tour.json', stage === 'architecture' ? graph.layers : graph.tour);
-    run(process.execPath, [finalizeScript, f.root], f.root);
+    await finalizeIncremental(f.root);
     expect(JSON.parse(f.persisted()[0]).analysis.status).toBe('complete');
   });
 
-  it('keeps unrelated updates publishable while a source parser repeatedly fails', () => {
-    const { root, baseCommit } = setupRepository({
+  it('keeps unrelated updates publishable while a source parser repeatedly fails', async () => {
+    const { root, baseCommit } = await setupRepository({
       'config.json': '{ "name": "valid" }',
       'src/a.ts': 'export const a = 1;\n',
       'src/b.ts': 'export const b = 2;\n',
@@ -1549,7 +1580,7 @@ export const recoveryTests = () => describe('prepare-incremental.mjs', () => {
     for (const value of [2, 3]) {
       writeProjectFile(root, 'src/a.ts', `export const a = ${value};\n`);
       const head = commit(root, `update a to ${value}`);
-      const { plan, scan } = prepare(root, base);
+      const { plan, scan } = await prepare(root, base);
       expect(plan.action).toBe('PARTIAL_UPDATE');
       expect(plan.filesToReanalyze).toEqual(['config.json', 'src/a.ts']);
       expect(plan.filesToAnalyze).toEqual(['config.json', 'src/a.ts']);
@@ -1566,7 +1597,7 @@ export const recoveryTests = () => describe('prepare-incremental.mjs', () => {
       for (const failure of failures) run(process.execPath, [join(skillDir, 'record-incremental-failure.mjs'), root, failure.stage, failure.message, failure.filePath], root);
       writeFileSync(join(intermediate, 'batch-1.json'), JSON.stringify({ nodes: [{ id: 'file:src/a.ts', type: 'file', filePath: 'src/a.ts', name: 'a.ts', summary: `Exports ${value}`, tags: [], complexity: 'simple' }], edges: [] }));
       run(python, [mergeScript, root], root);
-      run(process.execPath, [finalizeScript, root], root);
+      await finalizeIncremental(root);
       const graph = JSON.parse(readFileSync(join(root, '.ua', 'knowledge-graph.json'), 'utf8'));
       expect(graph.analysis.status).toBe('partial');
       expect(graph.nodes.find(node => node.filePath === 'src/a.ts').summary).toBe(`Exports ${value}`);
@@ -1576,14 +1607,14 @@ export const recoveryTests = () => describe('prepare-incremental.mjs', () => {
     }
     writeProjectFile(root, 'config.json', '{ "name": "recovered" }');
     commit(root, 'repair parser input');
-    const recovered = prepare(root, base);
+    const recovered = await prepare(root, base);
     expect(recovered.plan.filesToAnalyze).toContain('config.json');
     expect(recovered.plan.preparedFailures).toEqual([]);
     expect(recovered.scan.importFailures).toEqual([]);
   });
 
-  it('publishes successful files while retaining a malformed Ruby file as pending', () => {
-    const { root, baseCommit } = setupRepository({
+  it('publishes successful files while retaining a malformed Ruby file as pending', async () => {
+    const { root, baseCommit } = await setupRepository({
       'app/models/ghost.rb': 'class Ghost; end\n',
       'app/models/account.rb': 'class Account; end\n',
       'app/controllers/client.rb': 'class Client; def run; Ghost.new; Account.new; end; end\n',
@@ -1595,7 +1626,7 @@ export const recoveryTests = () => describe('prepare-incremental.mjs', () => {
     writeProjectFile(root, 'app/models/ghost.rb', 'class Ghost; end\nclass Broken <');
     writeProjectFile(root, 'src/a.ts', 'export const a = 2;\n');
     const head = commit(root, 'update source with malformed Ruby');
-    const { plan, scan } = prepare(root, baseCommit);
+    const { plan, scan } = await prepare(root, baseCommit);
     expect(plan.action).toBe('PARTIAL_UPDATE');
     expect(plan.filesToReanalyze).toEqual(['app/models/ghost.rb', 'src/a.ts']);
     expect(plan.filesToAnalyze).toEqual(['src/a.ts']);
@@ -1612,7 +1643,7 @@ export const recoveryTests = () => describe('prepare-incremental.mjs', () => {
       edges: [],
     }));
     run(python, [mergeScript, root], root);
-    run(process.execPath, [finalizeScript, root], root);
+    await finalizeIncremental(root);
     const published = JSON.parse(readFileSync(join(root, '.ua', 'knowledge-graph.json'), 'utf8'));
     expect(published.project.gitCommitHash).toBe(head);
     expect(published.analysis.status).toBe('partial');
@@ -1625,28 +1656,28 @@ export const recoveryTests = () => describe('prepare-incremental.mjs', () => {
     expect(published.edges.some(edge => edge.target === 'file:app/models/ghost.rb')).toBe(false);
     expect(JSON.parse(readFileSync(join(root, '.ua', 'fingerprints.json'), 'utf8')).files)
       .not.toHaveProperty('app/models/ghost.rb');
-    const retry = prepare(root, head);
+    const retry = await prepare(root, head);
     expect(retry.plan.filesToReanalyze).toEqual(['app/models/ghost.rb']);
     expect(retry.plan.filesToAnalyze).toEqual([]);
     expect(retry.plan.preparedFailures).toEqual(plan.preparedFailures);
   });
 
-  it('publishes a failed file as pending and retries it at the same commit', () => {
-    const f = symbolFixture(2);
+  it('publishes a failed file as pending and retries it at the same commit', async () => {
+    const f = await symbolFixture(2);
     writeProjectFile(f.root, 'src/a.ts', f.source([...f.names, 'added']));
     const head = commit(f.root, 'extend source');
-    const { plan } = prepare(f.root, f.baseCommit);
+    const { plan } = await prepare(f.root, f.baseCommit);
     expect(plan.filesToReanalyze).toEqual(['src/a.ts']);
     run(process.execPath, [join(skillDir, 'record-incremental-failure.mjs'), f.root, 'file-analysis', 'Agent failed after two attempts', 'src/a.ts'], f.root);
     run(python, [mergeScript, f.root], f.root);
-    run(process.execPath, [finalizeScript, f.root], f.root);
+    await finalizeIncremental(f.root);
     const graphPath = join(f.dataDir, 'knowledge-graph.json');
     const partial = JSON.parse(readFileSync(graphPath, 'utf8'));
     expect(partial.analysis.status).toBe('partial');
     expect(partial.analysis.failures).toEqual([{ stage: 'file-analysis', filePath: 'src/a.ts', message: 'Agent failed after two attempts' }]);
     expect(partial.nodes.some(node => node.filePath === 'src/a.ts')).toBe(false);
     expect(JSON.parse(readFileSync(join(f.dataDir, 'fingerprints.json'), 'utf8')).files).not.toHaveProperty('src/a.ts');
-    const retry = prepare(f.root, head);
+    const retry = await prepare(f.root, head);
     expect(retry.plan.action).toBe('PARTIAL_UPDATE');
     expect(retry.plan.filesToReanalyze).toEqual(['src/a.ts']);
     expect(partial.analysis.recovery[0]).toMatchObject({ filePath: 'src/a.ts', sourceCommit: f.baseCommit });
@@ -1657,26 +1688,26 @@ export const recoveryTests = () => describe('prepare-incremental.mjs', () => {
     expect(omitted.stderr).toContain('still-present');
     f.write('batch-1.json', { nodes: [f.fileNode, f.classNode, ...f.methodNodes], edges: f.methodNodes.map(node => ({ source: f.classNode.id, target: node.id, type: 'contains', direction: 'forward', weight: 1 })) });
     run(python, [mergeScript, f.root], f.root);
-    run(process.execPath, [finalizeScript, f.root], f.root);
+    await finalizeIncremental(f.root);
     const complete = JSON.parse(readFileSync(graphPath, 'utf8'));
     expect(complete.analysis.status).toBe('complete');
     expect(complete.analysis.failures).toEqual([]);
     expect(complete.analysis.recovery).toBeUndefined();
     expect(JSON.parse(readFileSync(join(f.dataDir, 'fingerprints.json'), 'utf8')).files).toHaveProperty('src/a.ts');
-    expect(prepare(f.root, head).plan.action).toBe('SKIP');
+    expect((await prepare(f.root, head)).plan.action).toBe('SKIP');
   });
 
-  it.each([false, true])('reanalyzes inbound semantic sources during recovery (caller changed: %s)', changedCaller => {
-    const f = symbolFixture(2, { 'src/b.ts': 'import { Service } from "./a";\nexport const result = new Service().method0();\n' });
+  it.each([false, true])('reanalyzes inbound semantic sources during recovery (caller changed: %s)', async changedCaller => {
+    const f = await symbolFixture(2, { 'src/b.ts': 'import { Service } from "./a";\nexport const result = new Service().method0();\n' });
     const previous = JSON.parse(f.persisted()[0]);
     previous.edges.push({ source: 'file:src/b.ts', target: f.methodNodes[0].id, type: 'calls', direction: 'forward', weight: 1 });
     writeFileSync(join(f.dataDir, 'knowledge-graph.json'), JSON.stringify(previous));
     writeProjectFile(f.root, 'src/a.ts', f.source([...f.names, 'added']));
     const head = commit(f.root, 'extend callee');
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     run(process.execPath, [join(skillDir, 'record-incremental-failure.mjs'), f.root, 'file-analysis', 'Failed callee analysis', 'src/a.ts'], f.root);
     run(python, [mergeScript, f.root], f.root);
-    run(process.execPath, [finalizeScript, f.root], f.root);
+    await finalizeIncremental(f.root);
     const partial = JSON.parse(f.persisted()[0]);
     expect(partial.analysis.recovery[0].dependentFiles).toEqual(['src/b.ts']);
     expect(partial.edges.some(edge => edge.type === 'calls')).toBe(false);
@@ -1684,7 +1715,7 @@ export const recoveryTests = () => describe('prepare-incremental.mjs', () => {
       writeProjectFile(f.root, 'src/b.ts', 'export const result = 42;\n');
       commit(f.root, 'remove call from source');
     }
-    const retry = prepare(f.root, head);
+    const retry = await prepare(f.root, head);
     expect(retry.plan.filesToAnalyze).toEqual(['src/a.ts', 'src/b.ts']);
     const methods = f.methodNodes.map(node => ({ ...node, id: `${node.id}:recovered` }));
     f.write('batch-1.json', {
@@ -1695,62 +1726,62 @@ export const recoveryTests = () => describe('prepare-incremental.mjs', () => {
       ],
     });
     run(python, [mergeScript, f.root], f.root);
-    run(process.execPath, [finalizeScript, f.root], f.root);
+    await finalizeIncremental(f.root);
     const complete = JSON.parse(f.persisted()[0]);
     expect(complete.analysis.status).toBe('complete');
     expect(complete.edges.filter(edge => edge.type === 'calls')).toEqual(changedCaller ? [] : [{ source: 'file:src/b.ts', target: methods[0].id, type: 'calls', direction: 'forward', weight: 1 }]);
   });
 
-  it('validates deleted pending symbols against their original source revision', () => {
-    const f = symbolFixture(2);
+  it('validates deleted pending symbols against their original source revision', async () => {
+    const f = await symbolFixture(2);
     writeProjectFile(f.root, 'src/a.ts', f.source([f.names[1]]));
     const head = commit(f.root, 'delete method before failed analysis');
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     run(process.execPath, [join(skillDir, 'record-incremental-failure.mjs'), f.root, 'file-analysis', 'Failed after deletion', 'src/a.ts'], f.root);
     run(python, [mergeScript, f.root], f.root);
-    run(process.execPath, [finalizeScript, f.root], f.root);
-    prepare(f.root, head);
+    await finalizeIncremental(f.root);
+    await prepare(f.root, head);
     f.write('batch-1.json', { nodes: [f.fileNode, f.classNode, f.methodNodes[1]], edges: [{ source: f.classNode.id, target: f.methodNodes[1].id, type: 'contains', direction: 'forward', weight: 1 }] });
     run(python, [mergeScript, f.root], f.root);
     expect(f.read('incremental-symbol-report.json').files[0].missing).toMatchObject([{ id: f.methodNodes[0].id, status: 'deleted' }]);
-    run(process.execPath, [finalizeScript, f.root], f.root);
+    await finalizeIncremental(f.root);
     expect(JSON.parse(f.persisted()[0]).analysis.status).toBe('complete');
   });
 
-  it('rejects failure reports from a previous preparation', () => {
-    const f = symbolFixture(2);
+  it('rejects failure reports from a previous preparation', async () => {
+    const f = await symbolFixture(2);
     writeProjectFile(f.root, 'src/a.ts', f.source([...f.names, 'added']));
     commit(f.root, 'extend source');
-    prepare(f.root, f.baseCommit);
+    await prepare(f.root, f.baseCommit);
     f.write('incremental-failures.json', { runId: 'old-run', failures: [{ stage: 'file-analysis', filePath: 'src/a.ts', message: 'Failed' }] });
     const result = spawnSync(process.execPath, [finalizeScript, f.root], { encoding: 'utf8' });
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain('different analysis run');
   });
 
-  it('retries a failed tour without reanalyzing successful files', () => {
-    const { root, baseCommit } = setupRepository({ 'src/a.ts': 'export const a = 1;\n' });
+  it('retries a failed tour without reanalyzing successful files', async () => {
+    const { root, baseCommit } = await setupRepository({ 'src/a.ts': 'export const a = 1;\n' });
     const graphPath = join(root, '.ua', 'knowledge-graph.json');
     const graph = JSON.parse(readFileSync(graphPath, 'utf8'));
     const paths = graph.nodes.map(node => node.filePath);
     graph.analysis = { version: 1, runId: 'partial-tour', status: 'partial', expectedFiles: paths, completedFiles: paths, failures: [{ stage: 'tour', message: 'Agent timed out' }] };
     writeFileSync(graphPath, JSON.stringify(graph));
-    const { plan } = prepare(root, baseCommit);
+    const { plan } = await prepare(root, baseCommit);
     expect(plan.action).toBe('ARCHITECTURE_UPDATE');
     expect(plan.filesToReanalyze).toEqual([]);
     expect(plan.rerunTour).toBe(true);
     expect(plan.rerunArchitecture).toBe(false);
     run(python, [mergeScript, root], root);
     writeFileSync(join(root, '.ua', 'intermediate', 'tour.json'), JSON.stringify(graph.tour));
-    run(process.execPath, [finalizeScript, root], root);
+    await finalizeIncremental(root);
     expect(JSON.parse(readFileSync(graphPath, 'utf8')).analysis.status).toBe('complete');
   });
 
 });
 
 export const preparationTests = () => describe('prepare-incremental.mjs', () => {
-  it.each([undefined, 'unknown-policy'])('requires full analysis for a baseline with policy %s even at unchanged HEAD', policy => {
-    const { root, baseCommit } = setupRepository({
+  it.each([undefined, 'unknown-policy'])('requires full analysis for a baseline with policy %s even at unchanged HEAD', async policy => {
+    const { root, baseCommit } = await setupRepository({
       'src/a.ts': 'import { b } from "./b";\nexport function authorize(isAdmin: boolean) { return isAdmin && b > 0; }\n',
       'src/b.ts': 'export const b = 2;\n',
     });
@@ -1764,7 +1795,7 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     writeFileSync(fingerprintPath, JSON.stringify(fingerprints));
     const paths = ['knowledge-graph.json', 'fingerprints.json', 'meta.json'].map(name => join(root, '.ua', name));
     const previous = paths.map(path => readFileSync(path, 'utf8'));
-    const { plan, scan } = prepare(root, baseCommit);
+    const { plan, scan } = await prepare(root, baseCommit);
     expect(plan.action).toBe('FULL_UPDATE');
     expect(plan.filesToReanalyze).toEqual(scan.files.map(file => file.path).sort());
     expect(plan.reason).toContain('analysis policy');
@@ -1781,8 +1812,8 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     expect(paths.map(path => readFileSync(path, 'utf8'))).toEqual(previous);
   });
 
-  it('refreshes imports in the same run and only schedules the structural source', () => {
-    const { root, baseCommit } = setupRepository({
+  it('refreshes imports in the same run and only schedules the structural source', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/a.ts': 'export const a = 1;\n',
       'src/b.ts': 'export const b = 2;\n',
       'src/c.ts': 'export const c = 3;\n',
@@ -1791,7 +1822,7 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     writeProjectFile(root, 'src/a.ts', "import { b } from './b';\nexport const a = b;\n");
     commit(root, 'add import');
 
-    const { plan, scan, changedFiles } = prepare(root, baseCommit);
+    const { plan, scan, changedFiles } = await prepare(root, baseCommit);
     expect(plan.action).toBe('PARTIAL_UPDATE');
     expect(plan.filesToReanalyze).toEqual(['src/a.ts']);
     expect(changedFiles).toEqual(['src/a.ts']);
@@ -1799,8 +1830,8 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     expect(scan.importMap['src/c.ts']).toEqual([]);
   });
 
-  it('turns a local deletion into cleanup with an empty analyzer list', () => {
-    const { root, baseCommit } = setupRepository({
+  it('turns a local deletion into cleanup with an empty analyzer list', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/a.ts': 'export const a = 1;\n',
       'src/b.ts': 'export const b = 2;\n',
       'src/c.ts': 'export const c = 3;\n',
@@ -1817,7 +1848,7 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
       'utf-8',
     );
 
-    const { plan, scan, changedFiles } = prepare(root, baseCommit);
+    const { plan, scan, changedFiles } = await prepare(root, baseCommit);
     expect(plan.action).toBe('PARTIAL_UPDATE');
     expect(plan.filesToReanalyze).toEqual([]);
     expect(plan.deletedFiles).toEqual(['src/b.ts']);
@@ -1831,7 +1862,7 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     expect(retained.nodes.map(node => node.filePath)).not.toContain('src/b.ts');
 
     run(python, [mergeScript, root], root);
-    run(process.execPath, [finalizeScript, root], root);
+    await finalizeIncremental(root);
     const graph = JSON.parse(readFileSync(join(root, '.ua', 'knowledge-graph.json'), 'utf-8'));
     const fingerprints = JSON.parse(
       readFileSync(join(root, '.ua', 'fingerprints.json'), 'utf-8'),
@@ -1842,8 +1873,8 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     expect(fingerprints.files).not.toHaveProperty('src/b.ts');
   });
 
-  it('does not recover an import removed during this incremental run', () => {
-    const { root, baseCommit } = setupRepository({
+  it('does not recover an import removed during this incremental run', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/a.ts': "import { b } from './b';\nexport const a = b;\n",
       'src/b.ts': 'export const b = 2;\n',
       'src/c.ts': 'export const c = 3;\n',
@@ -1852,7 +1883,7 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     writeProjectFile(root, 'src/a.ts', 'export const a = 1;\n');
     commit(root, 'remove import');
 
-    const { plan, scan } = prepare(root, baseCommit);
+    const { plan, scan } = await prepare(root, baseCommit);
     expect(plan.filesToReanalyze).toEqual(['src/a.ts']);
     expect(scan.importMap['src/a.ts']).toEqual([]);
     const intermediate = join(root, '.ua', 'intermediate');
@@ -1881,8 +1912,8 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     expect(assembled.edges.filter(edge => edge.type === 'imports')).toHaveLength(0);
   });
 
-  it('removes a deleted target from unchanged import-map sources', () => {
-    const { root, baseCommit } = setupRepository({
+  it('removes a deleted target from unchanged import-map sources', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/a.ts': "import { b } from './b';\nexport const a = b;\n",
       'src/b.ts': 'export const b = 2;\n',
       'src/c.ts': 'export const c = 3;\n',
@@ -1891,14 +1922,14 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     unlinkSync(join(root, 'src/b.ts'));
     commit(root, 'delete imported target');
 
-    const { plan, scan } = prepare(root, baseCommit);
+    const { plan, scan } = await prepare(root, baseCommit);
     expect(plan.filesToReanalyze).toEqual([]);
     expect(plan.deletedFiles).toEqual(['src/b.ts']);
     expect(scan.importMap['src/a.ts']).toEqual([]);
   });
 
-  it('re-resolves unchanged importers when a preferred candidate is added', () => {
-    const { root, baseCommit } = setupRepository({
+  it('re-resolves unchanged importers when a preferred candidate is added', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/index.ts': "import { value } from './foo';\nexport { value };\n",
       'src/foo.js': 'export const value = 1;\n',
       'src/a.ts': 'export const a = 1;\n',
@@ -1907,7 +1938,7 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     writeProjectFile(root, 'src/foo.ts', 'export const value = 2;\n');
     commit(root, 'add preferred typescript candidate');
 
-    const { plan, scan } = prepare(root, baseCommit);
+    const { plan, scan } = await prepare(root, baseCommit);
     expect(plan.filesToReanalyze).toEqual(['src/foo.ts']);
     expect(scan.importMap['src/index.ts']).toEqual(['src/foo.ts']);
     const intermediate = join(root, '.ua', 'intermediate');
@@ -1940,8 +1971,8 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     ]);
   });
 
-  it('re-resolves unchanged importers to a fallback when a preferred candidate is deleted', () => {
-    const { root, baseCommit } = setupRepository({
+  it('re-resolves unchanged importers to a fallback when a preferred candidate is deleted', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/index.ts': "import { value } from './foo';\nexport { value };\n",
       'src/foo.ts': 'export const value = 2;\n',
       'src/foo.js': 'export const value = 1;\n',
@@ -1951,26 +1982,26 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     unlinkSync(join(root, 'src/foo.ts'));
     commit(root, 'delete preferred typescript candidate');
 
-    const { plan, scan } = prepare(root, baseCommit);
+    const { plan, scan } = await prepare(root, baseCommit);
     expect(plan.filesToReanalyze).toEqual([]);
     expect(scan.importMap['src/index.ts']).toEqual(['src/foo.js']);
   });
 
-  it('re-resolves unchanged C# consumers when a declaration changes its namespace', () => {
-    const { root, baseCommit } = setupRepository({
+  it('re-resolves unchanged C# consumers when a declaration changes its namespace', async () => {
+    const { root, baseCommit } = await setupRepository({
       'Consumer.cs': 'using Models; public class Consumer { public Item Value { get; set; } }',
       'Item.cs': 'namespace Models; public class Item {}',
       'Other.cs': 'namespace Other; public class Spare {}',
     });
     writeProjectFile(root, 'Item.cs', 'namespace Renamed; public class Item {}');
     commit(root, 'move type namespace');
-    const { scan } = prepare(root, baseCommit);
+    const { scan } = await prepare(root, baseCommit);
     expect(scan.importMap['Consumer.cs']).toEqual([]);
   });
 
-  it.each(['tsconfig.json', 'jsconfig.json', 'config/aliases.json', 'config/aliases.jsonc'])('re-resolves unchanged importers when %s changes', configPath => {
+  it.each(['tsconfig.json', 'jsconfig.json', 'config/aliases.json', 'config/aliases.jsonc'])('re-resolves unchanged importers when %s changes', async configPath => {
     const inherited = configPath.startsWith('config/');
-    const { root, baseCommit } = setupRepository({
+    const { root, baseCommit } = await setupRepository({
       ...(inherited ? { 'tsconfig.json': JSON.stringify({ extends: `./${configPath}` }) } : {}),
       [configPath]: JSON.stringify({
         compilerOptions: { baseUrl: inherited ? '..' : '.', paths: { '@/*': ['src/*'] } },
@@ -1985,12 +2016,12 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     }));
     commit(root, 'change alias target');
 
-    const { scan } = prepare(root, baseCommit);
+    const { scan } = await prepare(root, baseCommit);
     expect(scan.importMap['src/index.ts']).toEqual(['alternate/foo.ts']);
   });
 
-  it('re-resolves NodeNext import conditions when the importing package changes type', () => {
-    const { root, baseCommit } = setupRepository({
+  it('re-resolves NodeNext import conditions when the importing package changes type', async () => {
+    const { root, baseCommit } = await setupRepository({
       'package.json': JSON.stringify({ private: true, workspaces: ['packages/*'], type: 'module' }),
       'tsconfig.json': JSON.stringify({ compilerOptions: { module: 'nodenext' } }),
       'packages/shared/package.json': JSON.stringify({ name: 'shared', exports: { import: './esm.ts', require: './cjs.ts' } }),
@@ -2002,12 +2033,12 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     expect(baseline.importMap['src/index.ts']).toEqual(['packages/shared/esm.ts']);
     writeProjectFile(root, 'package.json', JSON.stringify({ private: true, workspaces: ['packages/*'], type: 'commonjs' }));
     commit(root, 'change importing package module format');
-    const { scan } = prepare(root, baseCommit);
+    const { scan } = await prepare(root, baseCommit);
     expect(scan.importMap['src/index.ts']).toEqual(['packages/shared/cjs.ts']);
   });
 
-  it('re-resolves unchanged importers when a workspace manifest changes', () => {
-    const { root, baseCommit } = setupRepository({
+  it('re-resolves unchanged importers when a workspace manifest changes', async () => {
+    const { root, baseCommit } = await setupRepository({
       'package.json': JSON.stringify({ private: true, workspaces: ['packages/*'] }),
       'packages/shared/package.json': JSON.stringify({
         name: '@acme/shared',
@@ -2027,12 +2058,12 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     }));
     commit(root, 'change workspace package export target');
 
-    const { scan } = prepare(root, baseCommit);
+    const { scan } = await prepare(root, baseCommit);
     expect(scan.importMap['src/index.ts']).toEqual(['packages/shared/src/alternate.ts']);
   });
 
-  it('re-resolves unchanged importers when pnpm workspace globs change', () => {
-    const { root, baseCommit } = setupRepository({
+  it('re-resolves unchanged importers when pnpm workspace globs change', async () => {
+    const { root, baseCommit } = await setupRepository({
       'package.json': JSON.stringify({ private: true }),
       'pnpm-workspace.yaml': "packages:\n  - 'packages/*'\n",
       'packages/shared/package.json': JSON.stringify({ name: '@acme/shared', main: 'src/index.ts' }),
@@ -2046,11 +2077,11 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     writeProjectFile(root, 'pnpm-workspace.yaml', "packages:\n  - 'other/*'\n");
     commit(root, 'change pnpm workspace globs');
 
-    const { scan } = prepare(root, baseCommit);
+    const { scan } = await prepare(root, baseCommit);
     expect(scan.importMap['src/index.ts']).toEqual([]);
   });
-  it('aborts without advancing baselines when import extraction reports a config failure', () => {
-    const { root, baseCommit } = setupRepository({
+  it('aborts without advancing baselines when import extraction reports a config failure', async () => {
+    const { root, baseCommit } = await setupRepository({
       'tsconfig.json': JSON.stringify({
         compilerOptions: { baseUrl: '.', paths: { '@/*': ['src/*'] } },
       }),
@@ -2081,8 +2112,8 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     expect(readFileSync(scanPath, 'utf-8')).toBe(scanBefore);
   });
 
-  it('refreshes require imports as structural changes and schedules analysis', () => {
-    const { root, baseCommit } = setupRepository({
+  it('refreshes require imports as structural changes and schedules analysis', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/index.js': "const value = require('./a');\nmodule.exports = value;\n",
       'src/a.js': 'module.exports = 1;\n',
       'src/b.js': 'module.exports = 2;\n',
@@ -2095,15 +2126,15 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     );
     commit(root, 'change require dependency');
 
-    const { plan, scan } = prepare(root, baseCommit);
+    const { plan, scan } = await prepare(root, baseCommit);
     expect(plan.action).toBe('PARTIAL_UPDATE');
     expect(plan.contentFiles).toEqual([]);
     expect(plan.filesToReanalyze).toEqual(['src/index.js']);
     expect(scan.importMap['src/index.js']).toEqual(['src/b.js']);
   });
 
-  it('requires analysis for changed bytes without proof of semantic equivalence', () => {
-    const { root, baseCommit } = setupRepository({
+  it('requires analysis for changed bytes without proof of semantic equivalence', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/a.ts': 'export function value() {\n  return 1;\n}\n',
       'src/b.ts': 'export const b = 2;\n',
       'src/c.ts': 'export const c = 3;\n',
@@ -2112,30 +2143,30 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     writeProjectFile(root, 'src/a.ts', 'export function value() {\r\n  return 1;\r\n}\r\n');
     commit(root, 'convert line endings');
 
-    const { plan, changedFiles } = prepare(root, baseCommit);
+    const { plan, changedFiles } = await prepare(root, baseCommit);
     expect(plan.action).toBe('PARTIAL_UPDATE');
     expect(plan.contentFiles).toEqual(['src/a.ts']);
     expect(plan.filesToReanalyze).toEqual(['src/a.ts']);
     expect(changedFiles).toEqual(['src/a.ts']);
   });
 
-  it('applies a new explicit exclude against the current inventory at the same commit', () => {
-    const { root, baseCommit } = setupRepository({
+  it('applies a new explicit exclude against the current inventory at the same commit', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/a.ts': 'export const a = 1;\n',
       'src/b.ts': 'export const b = 2;\n',
       'src/c.ts': 'export const c = 3;\n',
       'feature/old.ts': 'export const old = true;\n',
     });
 
-    const { plan, scan } = prepare(root, baseCommit, ['--exclude', 'feature/']);
+    const { plan, scan } = await prepare(root, baseCommit, { excludePatterns: ['feature/'] });
     expect(plan.headCommit).toBe(baseCommit);
     expect(plan.filesToReanalyze).toEqual([]);
     expect(plan.deletedFiles).toEqual(['feature/old.ts']);
     expect(scan.files.map(file => file.path)).not.toContain('feature/old.ts');
   });
 
-  it('conservatively analyzes an existing non-code file missing from a legacy fingerprint baseline', () => {
-    const { root, baseCommit } = setupRepository({
+  it('conservatively analyzes an existing non-code file missing from a legacy fingerprint baseline', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/a.ts': 'export const a = 1;\n',
       'src/b.ts': 'export const b = 2;\n',
       'src/c.ts': 'export const c = 3;\n',
@@ -2148,13 +2179,13 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     writeProjectFile(root, 'docs/guide.md', '# Guide\n\nNew body.\n');
     commit(root, 'update legacy-unfingerprinted docs');
 
-    const { plan } = prepare(root, baseCommit);
+    const { plan } = await prepare(root, baseCommit);
     expect(plan.filesToReanalyze).toEqual(['docs/guide.md']);
     expect(plan.reason).toContain('require analysis');
   });
 
-  it('treats parsed non-code content changes as structural', () => {
-    const { root, baseCommit } = setupRepository({
+  it('treats parsed non-code content changes as structural', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/a.ts': 'export const a = 1;\n',
       'src/b.ts': 'export const b = 2;\n',
       'src/c.ts': 'export const c = 3;\n',
@@ -2167,12 +2198,12 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     writeProjectFile(root, 'docs/guide.md', '# Guide\n\nNew body.\n');
     commit(root, 'update parsed non-code content');
 
-    const { plan } = prepare(root, baseCommit);
+    const { plan } = await prepare(root, baseCommit);
     expect(plan.filesToReanalyze).toEqual(['docs/guide.md']);
   });
 
-  it('keeps authorization summaries stale until changed content is analyzed', () => {
-    const { root, baseCommit } = setupRepository({
+  it('keeps authorization summaries stale until changed content is analyzed', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/a.ts': 'export function authorize(isAdmin: boolean) { return isAdmin; }\n',
       'src/b.ts': 'export const b = 2;\n',
       'src/c.ts': 'export const c = 3;\n',
@@ -2190,12 +2221,11 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     writeProjectFile(root, 'src/a.ts', 'export function authorize(isAdmin: boolean) { return true; }\n');
     commit(root, 'change authorization behavior');
 
-    const { plan } = prepare(root, baseCommit);
+    const { plan } = await prepare(root, baseCommit);
     expect(plan.action).toBe('PARTIAL_UPDATE');
     expect(plan.contentFiles).toEqual(['src/a.ts']);
     expect(plan.filesToReanalyze).toEqual(['src/a.ts']);
-    const result = spawnSync(process.execPath, [finalizeScript, root], { cwd: root, encoding: 'utf-8' });
-    expect(result.status).not.toBe(0);
+    await expect(finalizeIncremental(root)).rejects.toThrow();
     expect(readFileSync(graphPath, 'utf-8')).toBe(graphBefore);
     expect(readFileSync(fingerprintPath, 'utf-8')).toBe(fingerprintsBefore);
     expect(readFileSync(metaPath, 'utf-8')).toBe(metaBefore);
@@ -2212,8 +2242,8 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     expect(readFileSync(metaPath, 'utf-8')).toBe(metaBefore);
   });
 
-  it('removes files newly covered by .understandignore without analyzing them', () => {
-    const { root, baseCommit } = setupRepository({
+  it('removes files newly covered by .understandignore without analyzing them', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/a.ts': 'export const a = 1;\n',
       'src/b.ts': 'export const b = 2;\n',
       'src/c.ts': 'export const c = 3;\n',
@@ -2222,15 +2252,15 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     writeProjectFile(root, '.understandignore', 'legacy/\n');
     commit(root, 'ignore legacy');
 
-    const { plan } = prepare(root, baseCommit);
+    const { plan } = await prepare(root, baseCommit);
     expect(plan.filesToReanalyze).toEqual([]);
     expect(plan.deletedFiles).toEqual(['legacy/old.ts']);
     expect(plan.ignoredFiles).toContain('.understandignore');
     expect(plan.action).toBe('ARCHITECTURE_UPDATE');
   });
 
-  it('handles renames and spaces as a delete plus add', () => {
-    const { root, baseCommit } = setupRepository({
+  it('handles renames and spaces as a delete plus add', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/old name.ts': 'export const value = 1;\n',
       'src/a.ts': 'export const a = 1;\n',
       'src/b.ts': 'export const b = 2;\n',
@@ -2239,16 +2269,16 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     renameSync(join(root, 'src/old name.ts'), join(root, 'src/new name.ts'));
     commit(root, 'rename spaced file');
 
-    const { plan } = prepare(root, baseCommit);
+    const { plan } = await prepare(root, baseCommit);
     expect(plan.deletedFiles).toEqual(['src/old name.ts']);
     expect(plan.filesToReanalyze).toEqual(['src/new name.ts']);
   });
 
   it.skipIf(process.platform === 'win32')(
     'preserves literal backslashes in POSIX project paths',
-    () => {
+    async () => {
       const literalPath = 'src/foo\\bar.js';
-      const { root, baseCommit } = setupRepository({
+      const { root, baseCommit } = await setupRepository({
         [literalPath]: 'function before() { return 1; }\nmodule.exports = before;\n',
         'src/a.js': 'module.exports = 1;\n',
         'src/b.js': 'module.exports = 2;\n',
@@ -2257,7 +2287,7 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
       writeProjectFile(root, literalPath, 'function after() { return 1; }\nmodule.exports = after;\n');
       commit(root, 'change literal backslash path');
 
-      const { plan, scan } = prepare(root, baseCommit);
+      const { plan, scan } = await prepare(root, baseCommit);
       expect(plan.filesToReanalyze).toEqual([literalPath]);
       expect(scan.files.map(file => file.path)).toContain(literalPath);
     },
@@ -2265,9 +2295,9 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
 
   it.skipIf(process.platform === 'win32')(
     'preserves newline-containing paths in the JSON analyzer handoff',
-    () => {
+    async () => {
       const newlinePath = 'src/line\nbreak.js';
-      const { root, baseCommit } = setupRepository({
+      const { root, baseCommit } = await setupRepository({
         [newlinePath]: 'function before() { return 1; }\nmodule.exports = before;\n',
         'src/a.js': 'module.exports = 1;\n',
         'src/b.js': 'module.exports = 2;\n',
@@ -2280,14 +2310,14 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
       );
       commit(root, 'change newline path');
 
-      const { plan, changedFiles } = prepare(root, baseCommit);
+      const { plan, changedFiles } = await prepare(root, baseCommit);
       expect(plan.filesToReanalyze).toEqual([newlinePath]);
       expect(changedFiles).toEqual([newlinePath]);
     },
   );
 
-  it('keeps the same new-directory decision when preparation is retried', () => {
-    const { root, baseCommit } = setupRepository({
+  it('keeps the same new-directory decision when preparation is retried', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/a.ts': 'export const a = 1;\n',
       'src/b.ts': 'export const b = 2;\n',
       'src/c.ts': 'export const c = 3;\n',
@@ -2296,15 +2326,15 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     writeProjectFile(root, 'new-package/index.ts', 'export const added = true;\n');
     commit(root, 'add package');
 
-    const first = prepare(root, baseCommit).plan;
-    const second = prepare(root, baseCommit).plan;
+    const first = (await prepare(root, baseCommit)).plan;
+    const second = (await prepare(root, baseCommit)).plan;
     expect(first.action).toBe('ARCHITECTURE_UPDATE');
     expect(second.action).toBe(first.action);
     expect(second.filesToReanalyze).toEqual(['new-package/index.ts']);
   });
 
-  it('reuses the preserved import map when retrying a different head', () => {
-    const { root, baseCommit } = setupRepository({
+  it('reuses the preserved import map when retrying a different head', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/index.js': "const value = require('./a');\nmodule.exports = value;\n",
       'src/a.js': 'module.exports = 1;\n',
       'src/b.js': 'module.exports = 2;\n',
@@ -2316,24 +2346,25 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
       "const value = require('./b');\nmodule.exports = value;\n",
     );
     commit(root, 'abandoned head changes import');
-    const abandoned = prepare(root, baseCommit);
+    const abandoned = await prepare(root, baseCommit);
     expect(abandoned.scan.importMap['src/index.js']).toEqual(['src/b.js']);
 
-    git(root, ['reset', '--hard', baseCommit]);
+    writeProjectFile(root, 'src/index.js', "const value = require('./a');\nmodule.exports = value;\n");
+    git(root, ['update-ref', 'HEAD', baseCommit]);
     writeProjectFile(
       root,
       'src/c.js',
       'function changedC() { return 3; }\nmodule.exports = changedC;\n',
     );
     commit(root, 'replacement head changes another file');
-    const replacement = prepare(root, baseCommit);
+    const replacement = await prepare(root, baseCommit);
 
     expect(replacement.scan.importMap['src/index.js']).toEqual(['src/a.js']);
     expect(replacement.plan.filesToReanalyze).toEqual(['src/c.js']);
   });
 
-  it('does not advance the baseline for generated-artifact-only commits', () => {
-    const { root, baseCommit } = setupRepository({
+  it('does not advance the baseline for generated-artifact-only commits', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/a.ts': 'export const a = 1;\n',
       'src/b.ts': 'export const b = 2;\n',
       'src/c.ts': 'export const c = 3;\n',
@@ -2342,16 +2373,16 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     writeProjectFile(root, '.ua/tracked-generated.json', '{}\n');
     commit(root, 'generated output', { forcePaths: ['.ua/tracked-generated.json'] });
 
-    const { plan } = prepare(root, baseCommit);
+    const { plan } = await prepare(root, baseCommit);
     expect(plan.action).toBe('SKIP');
     expect(plan.generatedArtifactFiles).toEqual(['.ua/tracked-generated.json']);
-    run(process.execPath, [finalizeScript, root], root);
+    await finalizeIncremental(root);
     const meta = JSON.parse(readFileSync(join(root, '.ua', 'meta.json'), 'utf-8'));
     expect(meta.gitCommitHash).toBe(baseCommit);
   });
 
-  it('refuses to stamp HEAD when an analyzable untracked file is present', () => {
-    const { root, baseCommit } = setupRepository({
+  it('refuses to stamp HEAD when an analyzable untracked file is present', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/a.ts': 'export const a = 1;\n',
       'src/b.ts': 'export const b = 2;\n',
       'src/c.ts': 'export const c = 3;\n',
@@ -2372,8 +2403,8 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     expect(readFileSync(metaPath, 'utf-8')).toBe(metaBefore);
   });
 
-  it('refuses a partial-commit update when another analyzed file is still unstaged', () => {
-    const { root, baseCommit } = setupRepository({
+  it('refuses a partial-commit update when another analyzed file is still unstaged', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/a.ts': 'export const a = 1;\n',
       'src/b.ts': 'export const b = 2;\n',
       'src/c.ts': 'export const c = 3;\n',
@@ -2391,8 +2422,8 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     expect(result.stderr).toContain('relevant uncommitted changes: src/b.ts');
   });
 
-  it('allows uncommitted files excluded by deterministic analysis rules', () => {
-    const { root, baseCommit } = setupRepository({
+  it('allows uncommitted files excluded by deterministic analysis rules', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/a.ts': 'export const a = 1;\n',
       'src/b.ts': 'export const b = 2;\n',
       'src/c.ts': 'export const c = 3;\n',
@@ -2402,13 +2433,13 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
     commit(root, 'committed structural change');
     writeProjectFile(root, 'dist/untracked.js', 'generated();\n');
 
-    const { plan } = prepare(root, baseCommit);
+    const { plan } = await prepare(root, baseCommit);
     expect(plan.filesToReanalyze).toEqual(['src/a.ts']);
   });
 
-  it('aborts rather than treating a transient scan read failure as deletion', () => {
+  it('aborts rather than treating a transient scan read failure as deletion', async () => {
     if (process.platform === 'win32' || (process.getuid && process.getuid() === 0)) return;
-    const { root, baseCommit } = setupRepository({
+    const { root, baseCommit } = await setupRepository({
       'src/a.ts': 'export const a = 1;\n',
       'src/b.ts': 'export const b = 2;\n',
       'src/c.ts': 'export const c = 3;\n',
@@ -2437,8 +2468,8 @@ export const preparationTests = () => describe('prepare-incremental.mjs', () => 
 });
 
 export const finalizationTests = () => describe('finalize-incremental.mjs', () => {
-  it('recovers an interrupted advanced baseline before planning changed files', () => {
-    const { root, baseCommit } = setupRepository({
+  it('recovers an interrupted advanced baseline before planning changed files', async () => {
+    const { root, baseCommit } = await setupRepository({
       'a.ts': 'export const a = 1;\n', 'b.ts': 'export const b = 2;\n',
       'c.ts': 'export const c = 3;\n', 'd.ts': 'export const d = 4;\n',
     });
@@ -2455,29 +2486,29 @@ export const finalizationTests = () => describe('finalize-incremental.mjs', () =
     });
     const journal = JSON.parse(readFileSync(join(ua, 'publication.json'), 'utf8'));
     for (const name of ['fingerprints.json', 'meta.json']) writeFileSync(join(ua, name), journal.next[name]);
-    const { plan } = prepare(root, baseCommit);
+    const { plan } = await prepare(root, baseCommit);
     expect(plan.filesToAnalyze).toContain('a.ts');
     expect(JSON.parse(readFileSync(join(ua, 'meta.json'), 'utf8'))).toEqual(meta);
     expect(existsSync(join(ua, 'publication.json'))).toBe(false);
   });
 
-  it('schedules distinct non-UTF-8 source bytes and migrates the decoded-string policy', () => {
-    const { root, baseCommit } = setupRepository({
+  it('schedules distinct non-UTF-8 source bytes and migrates the decoded-string policy', async () => {
+    const { root, baseCommit } = await setupRepository({
       'README.md': Buffer.from([0x80]), 'a.ts': 'export const a = 1;\n',
       'b.ts': 'export const b = 2;\n', 'c.ts': 'export const c = 3;\n',
     });
     writeFileSync(join(root, 'README.md'), Buffer.from([0x81]));
     commit(root, 'change raw bytes');
-    expect(prepare(root, baseCommit).plan.filesToAnalyze).toContain('README.md');
+    expect((await prepare(root, baseCommit)).plan.filesToAnalyze).toContain('README.md');
     const path = join(root, '.ua', 'fingerprints.json');
     const fingerprints = JSON.parse(readFileSync(path, 'utf8'));
     fingerprints.analysisPolicy = 'content-v1';
     writeFileSync(path, JSON.stringify(fingerprints));
-    expect(prepare(root, baseCommit).plan.action).toBe('FULL_UPDATE');
+    expect((await prepare(root, baseCommit)).plan.action).toBe('FULL_UPDATE');
   });
 
-  it('rejects invalid analyzer nodes before advancing any published artifact', () => {
-    const { root, baseCommit } = setupRepository({
+  it('rejects invalid analyzer nodes before advancing any published artifact', async () => {
+    const { root, baseCommit } = await setupRepository({
       'a.ts': 'export const a = 1;\n', 'b.ts': 'export const b = 2;\n',
       'c.ts': 'export const c = 3;\n', 'd.ts': 'export const d = 4;\n',
     });
@@ -2485,7 +2516,7 @@ export const finalizationTests = () => describe('finalize-incremental.mjs', () =
     const before = Object.fromEntries(['knowledge-graph.json', 'fingerprints.json', 'meta.json'].map(name => [name, readFileSync(join(ua, name), 'utf8')]));
     writeProjectFile(root, 'a.ts', 'export const a = 9;\n');
     commit(root, 'change implementation');
-    prepare(root, baseCommit);
+    await prepare(root, baseCommit);
     const candidate = JSON.parse(before['knowledge-graph.json']);
     delete candidate.nodes.find(node => node.filePath === 'a.ts').summary;
     writeFileSync(join(ua, 'intermediate', 'assembled-graph.json'), JSON.stringify(candidate));
@@ -2495,8 +2526,8 @@ export const finalizationTests = () => describe('finalize-incremental.mjs', () =
     for (const [name, content] of Object.entries(before)) expect(readFileSync(join(ua, name), 'utf8')).toBe(content);
   });
 
-  it('preserves local layer/tour text, removes dangling refs, and places new nodes by path', () => {
-    const { root, baseCommit } = setupRepository({
+  it('preserves local layer/tour text, removes dangling refs, and places new nodes by path', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/api/a.ts': 'export const a = 1;\n',
       'src/ui/view.ts': 'export const view = 1;\n',
       'src/other.ts': 'export const other = 1;\n',
@@ -2522,7 +2553,7 @@ export const finalizationTests = () => describe('finalize-incremental.mjs', () =
     writeFileSync(graphPath, JSON.stringify(previousGraph), 'utf-8');
     writeProjectFile(root, 'src/api/new.ts', "import { a } from './a';\nexport const value = a;\n");
     const headCommit = commit(root, 'add api file');
-    const { plan } = prepare(root, baseCommit);
+    const { plan } = await prepare(root, baseCommit);
     expect(plan.action).toBe('PARTIAL_UPDATE');
 
     const intermediate = join(root, '.ua', 'intermediate');
@@ -2546,7 +2577,7 @@ export const finalizationTests = () => describe('finalize-incremental.mjs', () =
       'utf-8',
     );
 
-    run(process.execPath, [finalizeScript, root], root);
+    await finalizeIncremental(root);
     const graph = JSON.parse(readFileSync(join(root, '.ua', 'knowledge-graph.json'), 'utf-8'));
     expect(graph.project.gitCommitHash).toBe(headCommit);
     expect(graph.layers.find(layer => layer.id === 'layer:api').nodeIds).toContain(newNode.id);
@@ -2562,8 +2593,8 @@ export const finalizationTests = () => describe('finalize-incremental.mjs', () =
     expect(Object.keys(fingerprints.files)).toHaveLength(5);
   });
 
-  it('does not advance graph, fingerprints, or meta when assembled output is missing', () => {
-    const { root, baseCommit } = setupRepository({
+  it('does not advance graph, fingerprints, or meta when assembled output is missing', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/a.ts': 'export const a = 1;\n',
       'src/b.ts': 'export const b = 2;\n',
       'src/c.ts': 'export const c = 3;\n',
@@ -2577,7 +2608,7 @@ export const finalizationTests = () => describe('finalize-incremental.mjs', () =
     const metaBefore = readFileSync(metaPath, 'utf-8');
     writeProjectFile(root, 'src/a.ts', 'export const renamed = 1;\n');
     commit(root, 'structural change');
-    prepare(root, baseCommit);
+    await prepare(root, baseCommit);
 
     const result = spawnSync(process.execPath, [finalizeScript, root], {
       cwd: root,
@@ -2593,14 +2624,14 @@ export const finalizationTests = () => describe('finalize-incremental.mjs', () =
   it.each([
     ['table', 'db/schema.sql', 'users'],
     ['endpoint', 'api/openapi.yaml', 'GET-users'],
-  ])('requires whole-file coverage alongside a %s child node', (nodeType, changedPath, name) => {
+  ])('requires whole-file coverage alongside a %s child node', async (nodeType, changedPath, name) => {
     const initialContent = nodeType === 'table'
       ? 'CREATE TABLE users (id INT);\n'
       : 'openapi: 3.0.0\npaths: {}\n';
     const changedContent = nodeType === 'table'
       ? 'CREATE TABLE users (id INT, name TEXT);\n'
       : 'openapi: 3.0.0\npaths:\n  /users: {}\n';
-    const { root, baseCommit } = setupRepository({
+    const { root, baseCommit } = await setupRepository({
       'src/a.ts': 'export const a = 1;\n',
       'src/b.ts': 'export const b = 2;\n',
       'src/c.ts': 'export const c = 3;\n',
@@ -2608,7 +2639,7 @@ export const finalizationTests = () => describe('finalize-incremental.mjs', () =
     });
     writeProjectFile(root, changedPath, changedContent);
     const headCommit = commit(root, `change ${nodeType} file`);
-    prepare(root, baseCommit);
+    await prepare(root, baseCommit);
 
     const intermediate = join(root, '.ua', 'intermediate');
     const retained = JSON.parse(readFileSync(join(intermediate, 'batch-existing.json'), 'utf-8'));
@@ -2626,22 +2657,20 @@ export const finalizationTests = () => describe('finalize-incremental.mjs', () =
       JSON.stringify({ nodes: [...retained.nodes, analyzedNode], edges: retained.edges }),
       'utf-8',
     );
-    const incomplete = spawnSync(process.execPath, [finalizeScript, root], { cwd: root, encoding: 'utf8' });
-    expect(incomplete.status).not.toBe(0);
-    expect(incomplete.stderr).toContain('missing whole-file nodes');
+    await expect(finalizeIncremental(root)).rejects.toThrow('missing whole-file nodes');
     writeFileSync(join(intermediate, 'assembled-graph.json'), JSON.stringify({
       nodes: [...retained.nodes, { ...analyzedNode, id: `file:${changedPath}`, type: 'file', name: changedPath }, analyzedNode],
       edges: retained.edges,
     }));
-    run(process.execPath, [finalizeScript, root], root);
+    await finalizeIncremental(root);
 
     const graph = JSON.parse(readFileSync(join(root, '.ua', 'knowledge-graph.json'), 'utf-8'));
     expect(graph.project.gitCommitHash).toBe(headCommit);
     expect(graph.nodes).toContainEqual(expect.objectContaining({ id: analyzedNode.id }));
   });
 
-  it('adds a newly introduced language to graph project metadata', () => {
-    const { root, baseCommit } = setupRepository({
+  it('adds a newly introduced language to graph project metadata', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/a.ts': 'export const a = 1;\n',
       'src/b.ts': 'export const b = 2;\n',
       'src/c.ts': 'export const c = 3;\n',
@@ -2649,7 +2678,7 @@ export const finalizationTests = () => describe('finalize-incremental.mjs', () =
     });
     writeProjectFile(root, 'src/script.py', 'value = 1\n');
     commit(root, 'add first python file');
-    prepare(root, baseCommit);
+    await prepare(root, baseCommit);
 
     const intermediate = join(root, '.ua', 'intermediate');
     const retained = JSON.parse(readFileSync(join(intermediate, 'batch-existing.json'), 'utf-8'));
@@ -2672,14 +2701,14 @@ export const finalizationTests = () => describe('finalize-incremental.mjs', () =
       }),
       'utf-8',
     );
-    run(process.execPath, [finalizeScript, root], root);
+    await finalizeIncremental(root);
 
     const graph = JSON.parse(readFileSync(join(root, '.ua', 'knowledge-graph.json'), 'utf-8'));
     expect(graph.project.languages).toEqual(['python', 'typescript']);
   });
 
-  it('removes a language from graph metadata when its last file is deleted', () => {
-    const { root, baseCommit } = setupRepository({
+  it('removes a language from graph metadata when its last file is deleted', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/a.ts': 'export const a = 1;\n',
       'src/b.ts': 'export const b = 2;\n',
       'src/c.ts': 'export const c = 3;\n',
@@ -2687,16 +2716,16 @@ export const finalizationTests = () => describe('finalize-incremental.mjs', () =
     });
     unlinkSync(join(root, 'src/script.py'));
     commit(root, 'remove last python file');
-    prepare(root, baseCommit);
+    await prepare(root, baseCommit);
     run(python, [mergeScript, root], root);
-    run(process.execPath, [finalizeScript, root], root);
+    await finalizeIncremental(root);
 
     const graph = JSON.parse(readFileSync(join(root, '.ua', 'knowledge-graph.json'), 'utf-8'));
     expect(graph.project.languages).toEqual(['typescript']);
   });
 
-  it('does not advance the baseline when analyzer output omits a changed file node', () => {
-    const { root, baseCommit } = setupRepository({
+  it('does not advance the baseline when analyzer output omits a changed file node', async () => {
+    const { root, baseCommit } = await setupRepository({
       'src/a.ts': 'export const a = 1;\n',
       'src/b.ts': 'export const b = 2;\n',
       'src/c.ts': 'export const c = 3;\n',
@@ -2710,7 +2739,7 @@ export const finalizationTests = () => describe('finalize-incremental.mjs', () =
     const metaBefore = readFileSync(metaPath, 'utf-8');
     writeProjectFile(root, 'src/a.ts', 'export const renamed = 1;\n');
     commit(root, 'structural change omitted by analyzer');
-    prepare(root, baseCommit);
+    await prepare(root, baseCommit);
 
     const intermediate = join(root, '.ua', 'intermediate');
     const retained = JSON.parse(readFileSync(join(intermediate, 'batch-existing.json'), 'utf-8'));
@@ -2732,13 +2761,13 @@ export const finalizationTests = () => describe('finalize-incremental.mjs', () =
 });
 
 export const publicationFailureTests = () => describe('publication failure preserves the baseline', () => {
-  function setupSkipRun() {
-    const { root, baseCommit } = setupRepository({
+  async function setupSkipRun() {
+    const { root, baseCommit } = await setupRepository({
       'src/index.js': "const value = require('./a');\nmodule.exports = value;\n",
       'src/a.js': 'module.exports = 1;\n',
       'src/b.js': 'module.exports = 2;\n',
     });
-    const { plan } = prepare(root, baseCommit);
+    const { plan } = await prepare(root, baseCommit);
     expect(plan.action).toBe('SKIP');
     const dataDir = join(root, '.ua');
     const graphPath = join(dataDir, 'knowledge-graph.json');
@@ -2751,8 +2780,8 @@ export const publicationFailureTests = () => describe('publication failure prese
     return { root, baseCommit, plan, graphPath, fingerprintPath, metaPath, breakMeta };
   }
 
-  it('preserves the previous graph and fingerprints when metadata is not a regular file', () => {
-    const f = setupSkipRun();
+  it('preserves the previous graph and fingerprints when metadata is not a regular file', async () => {
+    const f = await setupSkipRun();
     const graphBefore = JSON.parse(readFileSync(f.graphPath, 'utf-8'));
     const fingerprintsBefore = JSON.parse(readFileSync(f.fingerprintPath, 'utf-8'));
     f.breakMeta();
@@ -2766,8 +2795,8 @@ export const publicationFailureTests = () => describe('publication failure prese
     expect(JSON.parse(readFileSync(f.fingerprintPath, 'utf-8'))).toEqual(fingerprintsBefore);
   });
 
-  it('requires a full rebuild when the fingerprint baseline disappears after preparation', () => {
-    const f = setupSkipRun();
+  it('requires a full rebuild when the fingerprint baseline disappears after preparation', async () => {
+    const f = await setupSkipRun();
     const graphBefore = readFileSync(f.graphPath, 'utf-8');
     const metaBefore = readFileSync(f.metaPath, 'utf-8');
     rmSync(f.fingerprintPath);
@@ -2782,8 +2811,8 @@ export const publicationFailureTests = () => describe('publication failure prese
     expect(existsSync(f.fingerprintPath)).toBe(false);
   });
 
-  it('rejects a corrupted fingerprint store before publishing the graph', () => {
-    const f = setupSkipRun();
+  it('rejects a corrupted fingerprint store before publishing the graph', async () => {
+    const f = await setupSkipRun();
     const graphBefore = JSON.parse(readFileSync(f.graphPath, 'utf-8'));
     const corrupted = 'this is not json{';
     writeFileSync(f.fingerprintPath, corrupted, 'utf-8');

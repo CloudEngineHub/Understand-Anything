@@ -17,26 +17,21 @@ const manifest = {
 };
 
 describe("mergeDesignGraph", () => {
-  it("produces a valid kind:design graph", () => {
-    const res = mergeDesignGraph(manifest, [], project);
-    expect(res.success).toBe(true);
-    expect(res.data!.kind).toBe("design");
-  });
-  it("groups screens under their page layer and DS nodes under Design System", () => {
-    const { data } = mergeDesignGraph(manifest, [], project);
+  it("produces a design graph with page layers and a Design System-first tour", () => {
+    const result = mergeDesignGraph(manifest, [], project);
+    expect(result.success).toBe(true);
+    const { data } = result;
+    expect(data!.kind).toBe("design");
     const ds = data!.layers.find((l) => l.id === "layer:design-system")!;
     expect(ds.nodeIds).toEqual(expect.arrayContaining(["component:2:1", "token:color:brand"]));
     const page = data!.layers.find((l) => l.name === "Onboarding")!;
     expect(page.nodeIds).toEqual(expect.arrayContaining(["page:1:0", "screen:1:1"]));
+    expect(data!.tour[0].title).toBe("Design System");
   });
   it("applies design-analyzer enrichment by id", () => {
     const { data } = mergeDesignGraph(manifest, [{ nodes: [{ id: "screen:1:1", summary: "The sign-in screen", tags: ["auth", "entry"] }] }], project);
     const screen = data!.nodes.find((n) => n.id === "screen:1:1")!;
     expect(screen.summary).toBe("The sign-in screen");
     expect(screen.tags).toEqual(["auth", "entry"]);
-  });
-  it("builds a tour that starts with the Design System", () => {
-    const { data } = mergeDesignGraph(manifest, [], project);
-    expect(data!.tour[0].title).toBe("Design System");
   });
 });

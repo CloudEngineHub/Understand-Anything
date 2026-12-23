@@ -5,6 +5,11 @@ import { createProjectFixture } from '../../helpers/project-fixture.mjs';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { finalizeFull } from '../../../understand-anything-plugin/skills/understand/finalize-full.mjs';
+import { completeBatch } from '../../../understand-anything-plugin/skills/understand/complete-batch.mjs';
+import { computeBatches } from '../../../understand-anything-plugin/skills/understand/compute-batches.mjs';
+import { materializeBatch } from '../../../understand-anything-plugin/skills/understand/materialize-batch.mjs';
+import { prepareStructure } from '../../../understand-anything-plugin/skills/understand/prepare-structure.mjs';
 
 const skill = resolve('understand-anything-plugin/skills/understand');
 const save = (path, value) => writeFileSync(path, JSON.stringify(value));
@@ -67,8 +72,7 @@ const buildFixture = createProjectFixture('ua-full-contract-', (root, aSource) =
   };
   for (const [index, path] of [[1, 'a.ts'], [2, 'b.ts']]) {
     save(join(inter, `batch-${index}.json`), { nodes: [node(path)], edges: [] });
-    const completed = run('complete-batch.mjs', root, String(index), '1');
-    expect(completed.status, completed.stderr).toBe(0);
+    completeBatch(root, index, 1);
   }
   save(join(inter, 'assembled-graph.json'), graph);
   for (const name of ['knowledge-graph.json', 'fingerprints.json', 'meta.json']) save(join(ua, name), { previous: name });
@@ -81,46 +85,38 @@ function fixture({ aSource = 'export const a = 1;\n' } = {}) {
   return { ...prepared, ua, inter: join(ua, 'intermediate') };
 }
 
-function expectUnpublished(fixture) {
-  const result = run('finalize-full.mjs', fixture.root);
-  expect(result.status, result.stdout).not.toBe(0);
+async function expectUnpublished(fixture, message) {
+  await expect(finalizeFull(fixture.root)).rejects.toThrow(message);
   for (const name of ['knowledge-graph.json', 'fingerprints.json', 'meta.json']) expect(read(join(fixture.ua, name))).toEqual({ previous: name });
-  return result;
 }
 
 function failSecondBatch(f) {
   rmSync(join(f.inter, 'batch-2.json'));
   const failurePath = join(f.inter, 'failures.json');
   save(failurePath, [{ stage: 'file-analysis', filePath: 'b.ts', message: 'Agent failed after two attempts' }]);
-  const receipt = run('complete-batch.mjs', f.root, '2', '0', failurePath);
-  expect(receipt.status, receipt.stderr).toBe(0);
+  completeBatch(f.root, 2, 0, failurePath);
   f.graph.nodes = [node('a.ts')];
   save(join(f.inter, 'assembled-graph.json'), f.graph);
 }
 
 describe('full analysis publication contract', () => {
-  it('rejects configuration changes at direct full publication after completed batches', () => {
+  it('rejects configuration changes at direct full publication after completed batches', async () => {
     const fixtureData = fixture();
     const configurationPath = join(fixtureData.inter, 'analysis-config.json');
     save(configurationPath, { outputLanguage: 'en', mode: 'full' });
-    const computed = run('compute-batches.mjs', fixtureData.root, `--analysis-config=${configurationPath}`);
-    expect(computed.status, computed.stderr).toBe(0);
+    await computeBatches(fixtureData.root, { configurationPath });
     expect(read(join(fixtureData.inter, 'analysis-run.json')).inputIdentity).toBeTruthy();
-    const prepared = run('prepare-structure.mjs', fixtureData.root);
-    expect(prepared.status, prepared.stderr).toBe(0);
+    await prepareStructure(fixtureData.root, { concurrency: 1 });
     const manifest = read(join(fixtureData.inter, 'batches.json'));
     for (const batch of manifest.batches) {
       const semanticPath = join(fixtureData.inter, `semantic-${batch.batchIndex}.json`);
       save(semanticPath, { nodes: batch.files.map(file => ({ id: `file:${file.path}`,
         summary: `Exports a constant from ${file.path}`, tags: [], complexity: 'simple' })), edges: [] });
-      const materialized = run('materialize-batch.mjs', fixtureData.root,
+      const output = materializeBatch(fixtureData.root,
         join(fixtureData.inter, `structure-${batch.batchIndex}.json`), semanticPath,
         join(fixtureData.inter, `batch-${batch.batchIndex}.json`));
-      expect(materialized.status, materialized.stderr).toBe(0);
-      const output = JSON.parse(materialized.stdout);
       expect(output.failures).toEqual([]);
-      const completed = run('complete-batch.mjs', fixtureData.root, String(batch.batchIndex), String(output.partCount));
-      expect(completed.status, completed.stderr).toBe(0);
+      completeBatch(fixtureData.root, batch.batchIndex, output.partCount);
     }
     const merged = merge(fixtureData.root);
     expect(merged.status, merged.stderr).toBe(0);
@@ -128,10 +124,9 @@ describe('full analysis publication contract', () => {
     candidate.project = fixtureData.graph.project;
     save(join(fixtureData.inter, 'assembled-graph.json'), candidate);
     save(configurationPath, { outputLanguage: 'zh', mode: 'full' });
-    expect(expectUnpublished(fixtureData).stderr).toContain('Analysis inputs changed');
+    await expectUnpublished(fixtureData, 'Analysis inputs changed');
     save(configurationPath, { outputLanguage: 'en', mode: 'full' });
-    const finalized = run('finalize-full.mjs', fixtureData.root);
-    expect(finalized.status, finalized.stderr).toBe(0);
+    await finalizeFull(fixtureData.root);
   });
 
   it.each(['step', 'flow', 'domain'])('keeps architecture and tour validation enabled with a %s node', type => {
@@ -144,17 +139,16 @@ describe('full analysis publication contract', () => {
     expect(result.stderr).toContain('Tour is missing without a recorded failure');
   });
 
-  it('rejects cross-file source containment at full publication', () => {
+  it('rejects cross-file source containment at full publication', async () => {
     const fixtureData = fixture();
     fixtureData.graph.edges.push({ source: 'file:a.ts', target: 'file:b.ts', type: 'contains', direction: 'forward', weight: 1 });
     save(join(fixtureData.inter, 'assembled-graph.json'), fixtureData.graph);
-    expect(expectUnpublished(fixtureData).stderr).toContain('Invalid source contains relationship');
+    await expectUnpublished(fixtureData, 'Invalid source contains relationship');
   });
 
-  it('rejects cross-file source containment at direct review publication', () => {
+  it('rejects cross-file source containment at direct review publication', async () => {
     const fixtureData = fixture();
-    const initial = run('finalize-full.mjs', fixtureData.root);
-    expect(initial.status, initial.stderr).toBe(0);
+    await finalizeFull(fixtureData.root);
     const previous = readFileSync(join(fixtureData.ua, 'knowledge-graph.json'), 'utf8');
     const graph = JSON.parse(previous);
     graph.edges.push({ source: 'file:a.ts', target: 'file:b.ts', type: 'contains', direction: 'forward', weight: 1 });
@@ -163,7 +157,7 @@ describe('full analysis publication contract', () => {
     expect(readFileSync(join(fixtureData.ua, 'knowledge-graph.json'), 'utf8')).toBe(previous);
   });
 
-  it.each(['b.ts', undefined])('rejects failed-file placeholders with filePath %s before full publication', filePath => {
+  it.each(['b.ts', undefined])('rejects failed-file placeholders with filePath %s before full publication', async filePath => {
     const fixtureData = fixture();
     failSecondBatch(fixtureData);
     fixtureData.graph.nodes.push({ id: 'function:b.ts:b', type: 'function', name: 'b', filePath,
@@ -172,14 +166,13 @@ describe('full analysis publication contract', () => {
     const expected = filePath ? 'outside completed files' : 'requires filePath';
     expect(run('validate-full-analysis.mjs', fixtureData.root, join(fixtureData.inter, 'assembled-graph.json')).stderr).toContain(expected);
     expect(run('validate-review.mjs', fixtureData.root, 'full').stderr).toContain(expected);
-    expect(expectUnpublished(fixtureData).stderr).toContain(expected);
+    await expectUnpublished(fixtureData, expected);
   });
 
-  it.each(['b.ts', undefined])('rejects failed-file placeholders with filePath %s during published review', filePath => {
+  it.each(['b.ts', undefined])('rejects failed-file placeholders with filePath %s during published review', async filePath => {
     const fixtureData = fixture();
     failSecondBatch(fixtureData);
-    const published = run('finalize-full.mjs', fixtureData.root);
-    expect(published.status, published.stderr).toBe(0);
+    await finalizeFull(fixtureData.root);
     const previous = readFileSync(join(fixtureData.ua, 'knowledge-graph.json'), 'utf8');
     const reviewed = JSON.parse(previous);
     reviewed.nodes.push({ id: 'function:b.ts:b', type: 'function', name: 'b', filePath,
@@ -191,7 +184,7 @@ describe('full analysis publication contract', () => {
     expect(readFileSync(join(fixtureData.ua, 'knowledge-graph.json'), 'utf8')).toBe(previous);
   });
 
-  it('carries verified failure coverage to the reviewer and permits grounded completed-file recovery', () => {
+  it('carries verified failure coverage to the reviewer and permits grounded completed-file recovery', async () => {
     const fixtureData = fixture({ aSource: 'export function a() { return 1; }\n' });
     failSecondBatch(fixtureData);
     const validated = run('validate-full-analysis.mjs', fixtureData.root);
@@ -203,21 +196,20 @@ describe('full analysis publication contract', () => {
     fixtureData.graph.nodes.push({ id: 'function:a.ts:a', type: 'function', name: 'a', filePath: 'a.ts',
       summary: 'Returns one', tags: ['function'], complexity: 'simple' });
     save(join(fixtureData.inter, 'assembled-graph.json'), fixtureData.graph);
-    const finalized = run('finalize-full.mjs', fixtureData.root);
-    expect(finalized.status, finalized.stderr).toBe(0);
+    await finalizeFull(fixtureData.root);
     const published = read(join(fixtureData.ua, 'knowledge-graph.json'));
     expect(published.nodes.map(item => item.filePath)).toEqual(['a.ts', 'a.ts']);
     expect(published.analysis.completedFiles).toEqual(['a.ts']);
     expect(published.analysis.status).toBe('partial');
   });
 
-  it('rejects a stable dirty source snapshot as a Git baseline', () => {
+  it('rejects a stable dirty source snapshot as a Git baseline', async () => {
     const f = fixture();
     trackFixture(f);
     writeFileSync(join(f.root, 'a.ts'), 'export const a = 99;\n');
     expect(run('scan-project.mjs', f.root, join(f.inter, 'inventory.json'), '--exclude-analysis-data').status).toBe(0);
     expect(run('assemble-scan-result.mjs', join(f.inter, 'inventory.json'), join(f.inter, 'imports.json'), join(f.inter, 'narrative.json'), join(f.inter, 'scan-result.json')).status).toBe(0);
-    expect(expectUnpublished(f).stderr).toContain('Working tree has relevant uncommitted changes');
+    await expectUnpublished(f, 'Working tree has relevant uncommitted changes');
   });
 
   it('rechecks the source after the initial publication scan', async () => {
@@ -242,11 +234,11 @@ describe('full analysis publication contract', () => {
     for (const name of ['knowledge-graph.json', 'fingerprints.json', 'meta.json']) expect(read(join(f.ua, name))).toEqual({ previous: name });
   });
 
-  it('reviews an unchanged source baseline after a generated-artifact-only commit', () => {
+  it('reviews an unchanged source baseline after a generated-artifact-only commit', async () => {
     const f = fixture();
     trackFixture(f);
     for (const phase of ['architecture', 'tour']) expect(run('record-phase-failure.mjs', f.root, phase, 'Phase unavailable').status).toBe(0);
-    expect(run('finalize-full.mjs', f.root).status).toBe(0);
+    await finalizeFull(f.root);
     const baseline = readFileSync(join(f.ua, 'fingerprints.json'), 'utf8');
     const meta = readFileSync(join(f.ua, 'meta.json'), 'utf8');
     git(f.root, 'add', '.ua/knowledge-graph.json');
@@ -263,7 +255,7 @@ describe('full analysis publication contract', () => {
     expect(readFileSync(join(f.ua, 'meta.json'), 'utf8')).toBe(meta);
   });
 
-  it('validates accounted omissions and publishes after a failed optional reviewer without review.json', () => {
+  it('validates accounted omissions and publishes after a failed optional reviewer without review.json', async () => {
     const f = fixture();
     failSecondBatch(f);
     for (const phase of ['architecture', 'tour', 'review']) {
@@ -272,14 +264,14 @@ describe('full analysis publication contract', () => {
     const validated = run('validate-review.mjs', f.root, 'full');
     expect(validated.status, validated.stderr).toBe(0);
     expect(read(join(f.inter, 'review-validation.json'))).toMatchObject({ runId: 'analysis-run', issues: [], analysis: { status: 'partial', completedFiles: ['a.ts'] } });
-    expect(run('finalize-full.mjs', f.root).status).toBe(0);
+    await finalizeFull(f.root);
     save(join(f.inter, 'assembled-graph.json'), read(join(f.ua, 'knowledge-graph.json')));
     expect(run('validate-review.mjs', f.root, 'published').status).toBe(0);
     expect(run('finalize-review.mjs', f.root, '--failure', 'Reviewer unavailable').status).toBe(0);
     expect(read(join(f.ua, 'knowledge-graph.json')).analysis.failures.map(failure => failure.stage)).toEqual(['file-analysis', 'architecture', 'tour', 'review']);
   });
 
-  it('rejects unrecorded, stale, and forged review completeness exemptions', () => {
+  it('rejects unrecorded, stale, and forged review completeness exemptions', async () => {
     const f = fixture();
     expect(run('validate-review.mjs', f.root, 'full').stderr).toContain('without a recorded failure');
     for (const phase of ['architecture', 'tour']) expect(run('record-phase-failure.mjs', f.root, phase, 'Failed phase').status).toBe(0);
@@ -287,14 +279,14 @@ describe('full analysis publication contract', () => {
     save(join(f.inter, 'phase-failures.json'), { ...phases, runId: 'stale-run' });
     expect(run('validate-review.mjs', f.root, 'full').stderr).toContain('different analysis run');
     save(join(f.inter, 'phase-failures.json'), phases);
-    expect(run('finalize-full.mjs', f.root).status).toBe(0);
+    await finalizeFull(f.root);
     const candidate = read(join(f.ua, 'knowledge-graph.json'));
     candidate.analysis.failures.push({ stage: 'review', message: 'Forged exemption' });
     save(join(f.inter, 'assembled-graph.json'), candidate);
     expect(run('validate-review.mjs', f.root, 'published').stderr).toContain('preserve the published commit and analysis report');
   });
 
-  it('requires explicit failure coverage for reported import parser errors', () => {
+  it('requires explicit failure coverage for reported import parser errors', async () => {
     const f = fixture();
     f.scan.importFailures = [{ path: 'b.ts', stage: 'file-analyze', message: 'Import parser failed' }];
     save(join(f.inter, 'scan-result.json'), f.scan);
@@ -303,17 +295,16 @@ describe('full analysis publication contract', () => {
     expect(run('validate-full-analysis.mjs', f.root).stderr).toContain('original structure error');
     const failuresPath = join(f.inter, 'failures.json');
     save(failuresPath, [{ stage: 'structure', filePath: 'b.ts', message: 'Another reason' }]);
-    expect(run('complete-batch.mjs', f.root, '2', '0', failuresPath).status).toBe(0);
+    completeBatch(f.root, 2, 0, failuresPath);
     expect(run('validate-full-analysis.mjs', f.root).stderr).toContain('original structure error');
     save(failuresPath, [{ stage: 'structure', filePath: 'b.ts', message: 'Import parser failed' }]);
-    expect(run('complete-batch.mjs', f.root, '2', '0', failuresPath).status).toBe(0);
-    const result = run('finalize-full.mjs', f.root);
-    expect(result.status, result.stderr).toBe(0);
+    completeBatch(f.root, 2, 0, failuresPath);
+    await finalizeFull(f.root);
     expect(read(join(f.ua, 'knowledge-graph.json')).analysis).toMatchObject({ status: 'partial', expectedFiles: ['a.ts', 'b.ts'], completedFiles: ['a.ts'] });
     expect(read(join(f.ua, 'knowledge-graph.json')).analysis.failures).toEqual([{ stage: 'structure', filePath: 'b.ts', message: 'Import parser failed' }]);
   });
 
-  it('retains successful files within a partially failed batch', () => {
+  it('retains successful files within a partially failed batch', async () => {
     const f = fixture();
     f.manifest.batches[0].files.push(...f.manifest.batches[1].files);
     f.manifest.batches.pop();
@@ -323,17 +314,17 @@ describe('full analysis publication contract', () => {
     rmSync(join(f.inter, 'batch-2.json'));
     rmSync(join(f.inter, 'batch-2.complete.json'));
     save(join(f.inter, 'failures.json'), [{ stage: 'structure', filePath: 'b.ts', message: 'Parser failed' }]);
-    expect(run('complete-batch.mjs', f.root, '1', '1', join(f.inter, 'failures.json')).status).toBe(0);
+    completeBatch(f.root, 1, 1, join(f.inter, 'failures.json'));
     f.graph.nodes = [node('a.ts')];
     save(join(f.inter, 'assembled-graph.json'), f.graph);
-    expect(run('finalize-full.mjs', f.root).status).toBe(0);
+    await finalizeFull(f.root);
     expect(read(join(f.ua, 'knowledge-graph.json')).analysis.completedFiles).toEqual(['a.ts']);
   });
 
-  it('persists a failed review and clears only the review failure after recovery', () => {
+  it('persists a failed review and clears only the review failure after recovery', async () => {
     const f = fixture();
     failSecondBatch(f);
-    expect(run('finalize-full.mjs', f.root).status).toBe(0);
+    await finalizeFull(f.root);
     const before = read(join(f.ua, 'knowledge-graph.json'));
     const baseline = readFileSync(join(f.ua, 'fingerprints.json'), 'utf8');
     save(join(f.inter, 'assembled-graph.json'), { nodes: 'invalid review output' });
@@ -349,14 +340,13 @@ describe('full analysis publication contract', () => {
     expect(readFileSync(join(f.ua, 'fingerprints.json'), 'utf8')).toBe(baseline);
   });
 
-  it('publishes successful batches with durable failures and fingerprints only for completed files', () => {
+  it('publishes successful batches with durable failures and fingerprints only for completed files', async () => {
     const f = fixture();
     failSecondBatch(f);
     const merged = merge(f.root);
     expect(merged.status, merged.stderr).toBe(0);
     save(join(f.inter, 'assembled-graph.json'), { ...f.graph, ...read(join(f.inter, 'assembled-graph.json')) });
-    const result = run('finalize-full.mjs', f.root);
-    expect(result.status, result.stderr).toBe(0);
+    await finalizeFull(f.root);
     const published = read(join(f.ua, 'knowledge-graph.json'));
     expect(published.analysis).toMatchObject({ status: 'partial', expectedFiles: ['a.ts', 'b.ts'], completedFiles: ['a.ts'] });
     expect(published.analysis.failures[0]).toMatchObject({ filePath: 'b.ts', message: 'Agent failed after two attempts' });
@@ -369,7 +359,7 @@ describe('full analysis publication contract', () => {
     expect(run('finalize-review.mjs', f.root).stderr).toContain('preserve the published analysis report');
   });
 
-  it('requires explicit failure coverage and rejects stale outputs for failed files', () => {
+  it('requires explicit failure coverage and rejects stale outputs for failed files', async () => {
     const f = fixture();
     const path = join(f.inter, 'failures.json');
     save(path, [{ stage: 'file-analysis', filePath: 'foreign.ts', message: 'Failed' }]);
@@ -379,17 +369,16 @@ describe('full analysis publication contract', () => {
     failSecondBatch(f);
     f.graph.nodes.push(node('b.ts'));
     save(join(f.inter, 'assembled-graph.json'), f.graph);
-    expectUnpublished(f);
+    await expectUnpublished(f);
   });
 
-  it('publishes available file results when architecture and tour fail', () => {
+  it('publishes available file results when architecture and tour fail', async () => {
     const f = fixture();
     for (const phase of ['architecture', 'tour']) {
       const recorded = run('record-phase-failure.mjs', f.root, phase, 'Agent timed out after two attempts');
       expect(recorded.status, recorded.stderr).toBe(0);
     }
-    const result = run('finalize-full.mjs', f.root);
-    expect(result.status, result.stderr).toBe(0);
+    await finalizeFull(f.root);
     const graph = read(join(f.ua, 'knowledge-graph.json'));
     expect(graph.analysis.status).toBe('partial');
     expect(graph.analysis.completedFiles).toHaveLength(2);
@@ -398,54 +387,54 @@ describe('full analysis publication contract', () => {
     expect(graph.tour).toEqual([]);
   });
 
-  it('does not replace the published graph when every batch failed', () => {
+  it('does not replace the published graph when every batch failed', async () => {
     const f = fixture();
     failSecondBatch(f);
     rmSync(join(f.inter, 'batch-1.json'));
     save(join(f.inter, 'failures.json'), [{ stage: 'structure', filePath: 'a.ts', message: 'Parser failed' }]);
-    expect(run('complete-batch.mjs', f.root, '1', '0', join(f.inter, 'failures.json')).status).toBe(0);
+    completeBatch(f.root, 1, 0, join(f.inter, 'failures.json'));
     f.graph.nodes = [];
     save(join(f.inter, 'assembled-graph.json'), f.graph);
-    expect(expectUnpublished(f).stderr).toContain('No files completed analysis');
+    await expectUnpublished(f, 'No files completed analysis');
   });
 
-  it('rejects a completely missing batch at merge and publication', () => {
+  it('rejects a completely missing batch at merge and publication', async () => {
     const f = fixture();
     rmSync(join(f.inter, 'batch-2.json'));
     const result = merge(f.root);
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain('batch 2: output parts: missing');
-    expectUnpublished(f);
+    await expectUnpublished(f);
   });
 
-  it('requires a completion receipt even when file nodes are present', () => {
+  it('requires a completion receipt even when file nodes are present', async () => {
     const f = fixture();
     rmSync(join(f.inter, 'batch-2.complete.json'));
-    expectUnpublished(f);
+    await expectUnpublished(f);
   });
 
-  it('rejects receipts from an earlier run', () => {
+  it('rejects receipts from an earlier run', async () => {
     const f = fixture();
     saveRun(f.inter, 'next-analysis');
-    expect(expectUnpublished(f).stderr).toContain('different run');
+    await expectUnpublished(f, 'different run');
   });
 
-  it('rejects changed output after the completion receipt', () => {
+  it('rejects changed output after the completion receipt', async () => {
     const f = fixture();
     save(join(f.inter, 'batch-2.json'), { nodes: [node('b.ts')], edges: [], modified: true });
-    expect(expectUnpublished(f).stderr).toContain('output changed after completion');
+    await expectUnpublished(f, 'output changed after completion');
   });
 
-  it.each(['batch-01.json', 'batch-01-part-2.json', 'batch-1-part-02.json', 'batch-1-part-0.json', 'batch-01.complete.json'])('rejects unreceipted noncanonical output %s', name => {
+  it.each(['batch-01.json', 'batch-01-part-2.json', 'batch-1-part-02.json', 'batch-1-part-0.json', 'batch-01.complete.json'])('rejects unreceipted noncanonical output %s', async name => {
     const f = fixture();
     save(join(f.inter, name), { nodes: [{ ...node('a.ts'), summary: 'Unverified output' }], edges: [] });
     const result = merge(f.root);
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain(`Unexpected batch output: ${name}`);
-    expect(expectUnpublished(f).stderr).toContain(`Unexpected batch output: ${name}`);
+    await expectUnpublished(f, `Unexpected batch output: ${name}`);
   });
 
-  it('rejects an omitted scan path even when the original content digest is retained', () => {
+  it('rejects an omitted scan path even when the original content digest is retained', async () => {
     const f = fixture();
     f.scan.files = f.scan.files.filter(file => file.path !== 'b.ts');
     f.scan.totalFiles = 1;
@@ -460,48 +449,48 @@ describe('full analysis publication contract', () => {
     rmSync(join(f.inter, 'batch-2.complete.json'));
     f.graph.nodes.pop();
     save(join(f.inter, 'assembled-graph.json'), f.graph);
-    expect(expectUnpublished(f).stderr).toContain('Scan inventory: missing [b.ts]');
+    await expectUnpublished(f, 'Scan inventory: missing [b.ts]');
   });
 
-  it('rejects a missing last part even when its whole-file node is in the first part', () => {
+  it('rejects a missing last part even when its whole-file node is in the first part', async () => {
     const f = fixture();
     rmSync(join(f.inter, 'batch-1.json'));
     save(join(f.inter, 'batch-1-part-1.json'), { nodes: [node('a.ts')], edges: [] });
     const completion = run('complete-batch.mjs', f.root, '1', '2');
     expect(completion.status).not.toBe(0);
     expect(completion.stderr).toContain('output parts: missing');
-    expectUnpublished(f);
+    await expectUnpublished(f);
   });
 
-  it('checks the expected inventory independently of existing batch outputs', () => {
+  it('checks the expected inventory independently of existing batch outputs', async () => {
     const f = fixture();
     f.manifest.batches.pop();
     f.manifest.totalBatches = 1;
     save(join(f.inter, 'batches.json'), f.manifest);
     saveRun(f.inter);
-    expect(expectUnpublished(f).stderr).toContain('Batch manifest inventory: missing [b.ts]');
+    await expectUnpublished(f, 'Batch manifest inventory: missing [b.ts]');
   });
 
-  it('rejects a whole-file omission introduced after merge', () => {
+  it('rejects a whole-file omission introduced after merge', async () => {
     const f = fixture();
     f.graph.nodes.pop();
     save(join(f.inter, 'assembled-graph.json'), f.graph);
-    expect(expectUnpublished(f).stderr).toContain('whole-file coverage: missing [b.ts]');
+    await expectUnpublished(f, 'whole-file coverage: missing [b.ts]');
   });
 
-  it('rejects graph validation data loss before publication', () => {
+  it('rejects graph validation data loss before publication', async () => {
     const f = fixture();
     f.graph.edges.push({ source: 'file:a.ts', target: 'missing', type: 'imports', direction: 'forward', weight: 1 });
     save(join(f.inter, 'assembled-graph.json'), f.graph);
-    expect(expectUnpublished(f).stderr).toContain('Graph validation failed');
+    await expectUnpublished(f, 'Graph validation failed');
   });
 
-  it.each(['edit', 'add', 'delete'])('rejects source inventory %s after analysis', operation => {
+  it.each(['edit', 'add', 'delete'])('rejects source inventory %s after analysis', async operation => {
     const f = fixture();
     if (operation === 'edit') writeFileSync(join(f.root, 'a.ts'), 'export const a = 99;\n');
     if (operation === 'add') writeFileSync(join(f.root, 'c.ts'), 'export const c = 3;\n');
     if (operation === 'delete') rmSync(join(f.root, 'b.ts'));
-    expect(expectUnpublished(f).stderr).toContain('Source inventory changed');
+    await expectUnpublished(f, 'Source inventory changed');
   });
 
   it('publishes a complete validated graph and matching baseline', () => {
@@ -532,10 +521,9 @@ describe('full analysis publication contract', () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
-  it('publishes a reviewed graph against the saved baseline without batch receipts', () => {
+  it('publishes a reviewed graph against the saved baseline without batch receipts', async () => {
     const f = fixture();
-    const initial = run('finalize-full.mjs', f.root);
-    expect(initial.status, initial.stderr).toBe(0);
+    await finalizeFull(f.root);
     const baseline = readFileSync(join(f.ua, 'fingerprints.json'), 'utf8');
     const meta = readFileSync(join(f.ua, 'meta.json'), 'utf8');
     const reviewed = read(join(f.ua, 'knowledge-graph.json'));
@@ -549,9 +537,9 @@ describe('full analysis publication contract', () => {
     expect(readFileSync(join(f.ua, 'meta.json'), 'utf8')).toBe(meta);
   });
 
-  it('rejects review publication after source changes', () => {
+  it('rejects review publication after source changes', async () => {
     const f = fixture();
-    expect(run('finalize-full.mjs', f.root).status).toBe(0);
+    await finalizeFull(f.root);
     const published = readFileSync(join(f.ua, 'knowledge-graph.json'), 'utf8');
     writeFileSync(join(f.inter, 'assembled-graph.json'), published);
     writeFileSync(join(f.root, 'a.ts'), 'export const a = 100;\n');

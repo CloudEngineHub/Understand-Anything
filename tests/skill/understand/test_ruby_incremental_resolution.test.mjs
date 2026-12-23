@@ -4,6 +4,17 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, w
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { scanProject } from '../../../understand-anything-plugin/skills/understand/scan-project.mjs';
+import { extractImportMap } from '../../../understand-anything-plugin/skills/understand/extract-import-map.mjs';
+import { assembleScanResult } from '../../../understand-anything-plugin/skills/understand/scan-result-contract.mjs';
+import { computeBatches } from '../../../understand-anything-plugin/skills/understand/compute-batches.mjs';
+import { prepareStructure } from '../../../understand-anything-plugin/skills/understand/prepare-structure.mjs';
+import { materializeBatch } from '../../../understand-anything-plugin/skills/understand/materialize-batch.mjs';
+import { completeBatch } from '../../../understand-anything-plugin/skills/understand/complete-batch.mjs';
+import { completeIncrementalBatch } from '../../../understand-anything-plugin/skills/understand/analysis-resume.mjs';
+import { prepareIncremental } from '../../../understand-anything-plugin/skills/understand/prepare-incremental.mjs';
+import { finalizeFull } from '../../../understand-anything-plugin/skills/understand/finalize-full.mjs';
+import { finalizeIncremental } from '../../../understand-anything-plugin/skills/understand/finalize-incremental.mjs';
 
 const skillDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../../understand-anything-plugin/skills/understand');
 const python = process.platform === 'win32' ? 'python' : 'python3';
@@ -37,9 +48,10 @@ function merge(root) {
   execFileSync(python, [join(skillDir, 'merge-batch-graphs.py'), root], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
-function completeBatches(root, incremental) {
+async function completeBatches(root, incremental, cli) {
   const intermediate = join(root, '.ua', 'intermediate');
-  helper(root, 'prepare-structure.mjs', root, '1');
+  if (cli) helper(root, 'prepare-structure.mjs', root, '1');
+  else await prepareStructure(root, { concurrency: 1 });
   const schedule = readJson(join(intermediate, 'analysis-schedule.json'));
   for (const batch of schedule.batches) {
     const structurePath = join(intermediate, batch.structurePath);
@@ -57,14 +69,18 @@ function completeBatches(root, incremental) {
     });
     const annotationsPath = join(intermediate, `semantic-${batch.batchIndex}.json`);
     writeJson(annotationsPath, { nodes, edges: [] });
-    const output = JSON.parse(helper(root, 'materialize-batch.mjs', root, structurePath, annotationsPath,
-      join(intermediate, `batch-${batch.batchIndex}.json`)));
+    const outputPath = join(intermediate, `batch-${batch.batchIndex}.json`);
+    const output = cli
+      ? JSON.parse(helper(root, 'materialize-batch.mjs', root, structurePath, annotationsPath, outputPath))
+      : materializeBatch(root, structurePath, annotationsPath, outputPath);
     expect(output.failures).toEqual([]);
-    helper(root, incremental ? 'complete-incremental-batch.mjs' : 'complete-batch.mjs', root, String(batch.batchIndex), String(output.partCount));
+    if (cli) helper(root, incremental ? 'complete-incremental-batch.mjs' : 'complete-batch.mjs', root, String(batch.batchIndex), String(output.partCount));
+    else if (incremental) completeIncrementalBatch(root, batch.batchIndex, output.partCount);
+    else completeBatch(root, batch.batchIndex, output.partCount);
   }
 }
 
-function fixture(overrides = {}, { omitTarget = false } = {}) {
+async function fixture(overrides = {}, { omitTarget = false, cli = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'ua-ruby-incremental-'));
   roots.push(root);
   git(root, 'init', '-b', 'main');
@@ -88,19 +104,26 @@ function fixture(overrides = {}, { omitTarget = false } = {}) {
   const intermediate = join(dataDir, 'intermediate');
   mkdirSync(intermediate, { recursive: true });
   const inventoryPath = join(intermediate, 'inventory.json');
-  helper(root, 'scan-project.mjs', root, inventoryPath, '--exclude-analysis-data');
+  if (cli) helper(root, 'scan-project.mjs', root, inventoryPath, '--exclude-analysis-data');
+  else writeJson(inventoryPath, scanProject(root, { excludeAnalysisData: true }));
   const inventory = readJson(inventoryPath);
   const inputPath = join(intermediate, 'import-input.json');
   const importsPath = join(intermediate, 'imports.json');
   writeJson(inputPath, { projectRoot: root, files: inventory.files });
-  helper(root, 'extract-import-map.mjs', inputPath, importsPath);
+  if (cli) helper(root, 'extract-import-map.mjs', inputPath, importsPath);
+  else await extractImportMap(readJson(inputPath), importsPath);
   expect(readJson(importsPath).failures).toEqual([]);
   const narrative = { name: 'Ruby dependency fixture', description: 'Tracks Ruby constant resolution.', languages: ['ruby', 'markdown'], frameworks: [] };
   const narrativePath = join(intermediate, 'narrative.json');
   writeJson(narrativePath, narrative);
-  helper(root, 'assemble-scan-result.mjs', inventoryPath, importsPath, narrativePath, join(intermediate, 'scan-result.json'));
-  helper(root, 'compute-batches.mjs', root);
-  completeBatches(root, false);
+  if (cli) {
+    helper(root, 'assemble-scan-result.mjs', inventoryPath, importsPath, narrativePath, join(intermediate, 'scan-result.json'));
+    helper(root, 'compute-batches.mjs', root);
+  } else {
+    writeJson(join(intermediate, 'scan-result.json'), assembleScanResult(inventory, readJson(importsPath), narrative));
+    await computeBatches(root);
+  }
+  await completeBatches(root, false, cli);
   merge(root);
   const candidatePath = join(intermediate, 'assembled-graph.json');
   const graph = readJson(candidatePath);
@@ -108,23 +131,27 @@ function fixture(overrides = {}, { omitTarget = false } = {}) {
   graph.layers = [{ id: 'layer:ruby', name: 'Ruby source', description: 'Current fixture source', nodeIds: graph.nodes.map(node => node.id) }];
   graph.tour = [];
   writeJson(candidatePath, graph);
-  helper(root, 'finalize-full.mjs', root);
+  if (cli) helper(root, 'finalize-full.mjs', root);
+  else await finalizeFull(root);
   const read = filename => readJson(join(intermediate, filename));
   const published = () => readJson(join(dataDir, 'knowledge-graph.json'));
   const artifacts = () => ['knowledge-graph.json', 'fingerprints.json', 'meta.json'].map(name => readFileSync(join(dataDir, name), 'utf8'));
-  const prepare = () => {
-    helper(root, 'prepare-incremental.mjs', root, baseCommit);
+  const prepare = async () => {
+    if (cli) helper(root, 'prepare-incremental.mjs', root, baseCommit);
+    else await prepareIncremental(root, baseCommit);
     return { plan: read('incremental-plan.json'), scan: read('scan-result.json') };
   };
-  const publish = plan => {
+  const publish = async plan => {
     if (plan.filesToAnalyze.length) {
-      helper(root, 'compute-batches.mjs', root, `--changed-files=${join(intermediate, 'changed-files.json')}`);
-      completeBatches(root, true);
+      if (cli) helper(root, 'compute-batches.mjs', root, `--changed-files=${join(intermediate, 'changed-files.json')}`);
+      else await computeBatches(root, { changedFiles: new Set(read('changed-files.json')) });
+      await completeBatches(root, true, cli);
     }
     merge(root);
     if (plan.rerunArchitecture) writeJson(join(intermediate, 'layers.json'), []);
     if (plan.rerunTour) writeJson(join(intermediate, 'tour.json'), []);
-    helper(root, 'finalize-incremental.mjs', root);
+    if (cli) helper(root, 'finalize-incremental.mjs', root);
+    else await finalizeIncremental(root);
     expect(published().analysis.status).toBe('complete');
     expect(published().project.gitCommitHash).toBe(git(root, 'rev-parse', 'HEAD'));
   };
@@ -137,9 +164,9 @@ function importsFrom(graph, sourcePath) {
     .map(edge => paths.get(edge.target)).sort();
 }
 
-function assertRefresh(current, expected, changedPaths) {
+async function assertRefresh(current, expected, changedPaths) {
   const originalClient = git(current.root, 'show', `${current.baseCommit}:${clientPath}`);
-  const { plan, scan } = current.prepare();
+  const { plan, scan } = await current.prepare();
   expect(readFileSync(join(current.root, clientPath), 'utf8').trim()).toBe(originalClient);
   expect(plan.filesToAnalyze).not.toContain(clientPath);
   expect(scan.importMap[clientPath]).toEqual(expected);
@@ -147,7 +174,7 @@ function assertRefresh(current, expected, changedPaths) {
   expect(scan.importFailures).toEqual([]);
   expect(plan.preparedFailures).toEqual([]);
   for (const changedPath of changedPaths) expect(plan.filesToReanalyze).toContain(changedPath);
-  current.publish(plan);
+  await current.publish(plan);
   expect(importsFrom(current.published(), clientPath)).toEqual(expected);
   return { plan, scan };
 }
@@ -157,18 +184,18 @@ afterEach(() => {
 });
 
 describe('Ruby incremental resolution context', () => {
-  it.each([false, true])('refreshes an unchanged importer after a declaration rename (initially resolved=%s)', initiallyResolved => {
-    const current = fixture({ [targetPath]: initiallyResolved ? 'class Target; end\n' : 'class Previous; end\n' });
+  it.each([false, true])('refreshes an unchanged importer after a declaration rename (initially resolved=%s)', async initiallyResolved => {
+    const current = await fixture({ [targetPath]: initiallyResolved ? 'class Target; end\n' : 'class Previous; end\n' });
     expect(importsFrom(current.published(), clientPath)).toEqual(initiallyResolved ? [targetPath] : []);
     writeSource(current.root, targetPath, initiallyResolved ? 'class Replacement; end\n' : 'class Target; end\n');
     commit(current.root, 'rename declaration without changing file inventory');
-    assertRefresh(current, initiallyResolved ? [] : [targetPath], [targetPath]);
+    await assertRefresh(current, initiallyResolved ? [] : [targetPath], [targetPath]);
   }, 90_000);
 
-  it('refreshes an unchanged importer after Rails inflections change', () => {
+  it('refreshes an unchanged importer after Rails inflections change', async () => {
     const inflectionsPath = 'config/initializers/inflections.rb';
     const servicePath = 'app/services/api_client.rb';
-    const current = fixture({
+    const current = await fixture({
       [clientPath]: 'class Client\n  def run\n    APIClient.new\n  end\nend\n',
       [servicePath]: 'class APIClient; end\n',
       [inflectionsPath]: 'ActiveSupport::Inflector.inflections(:en) { |inflect| inflect.acronym "API" }\n',
@@ -176,11 +203,11 @@ describe('Ruby incremental resolution context', () => {
     expect(importsFrom(current.published(), clientPath)).toEqual([servicePath]);
     writeSource(current.root, inflectionsPath, 'ActiveSupport::Inflector.inflections(:en) { |inflect| inflect.acronym "HTTP" }\n');
     commit(current.root, 'change Rails acronym configuration');
-    assertRefresh(current, [], [inflectionsPath]);
+    await assertRefresh(current, [], [inflectionsPath]);
   }, 90_000);
 
-  it.each(['config/application.rb', 'tasks/autoload.rake'])('refreshes an unchanged importer after loader roots change in %s', loaderPath => {
-    const current = fixture({
+  it.each(['config/application.rb', 'tasks/autoload.rake'])('refreshes an unchanged importer after loader roots change in %s', async loaderPath => {
+    const current = await fixture({
       [clientPath]: 'class Client\n  def run\n    Report.new\n  end\nend\n',
       [loaderPath]: 'config.autoload_paths << Rails.root.join("extras")\n',
       'extras/report.rb': 'class Report; end\n',
@@ -189,11 +216,11 @@ describe('Ruby incremental resolution context', () => {
     expect(importsFrom(current.published(), clientPath)).toEqual(['extras/report.rb']);
     writeSource(current.root, loaderPath, 'config.autoload_paths << Rails.root.join("alternate")\n');
     commit(current.root, 'change Ruby loader root');
-    assertRefresh(current, ['alternate/report.rb'], [loaderPath]);
+    await assertRefresh(current, ['alternate/report.rb'], [loaderPath]);
   }, 90_000);
 
-  it.each(['delete', 'rename', 'add'])('refreshes unchanged importers after a declaration file %s', operation => {
-    const current = fixture({}, { omitTarget: operation === 'add' });
+  it.each(['delete', 'rename', 'add'])('refreshes unchanged importers after a declaration file %s', async operation => {
+    const current = await fixture({}, { omitTarget: operation === 'add' });
     expect(importsFrom(current.published(), clientPath)).toEqual(operation === 'add' ? [] : [targetPath]);
     if (operation === 'delete') unlinkSync(join(current.root, targetPath));
     else if (operation === 'rename') {
@@ -202,7 +229,7 @@ describe('Ruby incremental resolution context', () => {
     } else writeSource(current.root, targetPath, 'class Target; end\n');
     commit(current.root, `${operation} Ruby declaration file`);
     const expected = operation === 'delete' ? [] : [operation === 'rename' ? 'app/services/target.rb' : targetPath];
-    const { plan, scan } = assertRefresh(current, expected, expected);
+    const { plan, scan } = await assertRefresh(current, expected, expected);
     if (operation !== 'add') {
       expect(plan.deletedFiles).toContain(targetPath);
       expect(scan.importMap).not.toHaveProperty(targetPath);
@@ -210,19 +237,19 @@ describe('Ruby incremental resolution context', () => {
     }
   }, 90_000);
 
-  it('preserves selective import refresh for unrelated documentation changes', () => {
-    const current = fixture();
+  it('preserves selective import refresh for unrelated documentation changes', async () => {
+    const current = await fixture();
     writeSource(current.root, 'README.md', '# Ruby dependency fixture\nUpdated project documentation.\n');
     commit(current.root, 'update documentation');
-    const { plan, scan } = current.prepare();
+    const { plan, scan } = await current.prepare();
     expect(plan.importMapRefreshPaths).toEqual(['README.md']);
     expect(scan.importMap[clientPath]).toEqual([targetPath]);
-    current.publish(plan);
+    await current.publish(plan);
     expect(importsFrom(current.published(), clientPath)).toEqual([targetPath]);
   }, 90_000);
 
-  it('stops invalid Ruby loader context without changing the published baseline', () => {
-    const current = fixture();
+  it('stops invalid Ruby loader context without changing the published baseline', async () => {
+    const current = await fixture({}, { cli: true });
     const before = current.artifacts();
     writeSource(current.root, 'config/application.rb', 'config.autoload_paths << Rails.root.join("../outside")\n');
     commit(current.root, 'introduce invalid loader context');

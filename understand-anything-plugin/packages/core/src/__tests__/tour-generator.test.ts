@@ -38,30 +38,18 @@ const sampleGraph: KnowledgeGraph = {
 
 describe("tour-generator", () => {
   describe("buildTourGenerationPrompt", () => {
-    it("includes project name and description", () => {
+    it("builds a JSON tour prompt with project, node, and layer context", () => {
       const prompt = buildTourGenerationPrompt(sampleGraph);
       expect(prompt).toContain("test-project");
       expect(prompt).toContain("A test project");
-    });
-
-    it("includes all node summaries", () => {
-      const prompt = buildTourGenerationPrompt(sampleGraph);
       expect(prompt).toContain("Application entry point");
       expect(prompt).toContain("Route definitions");
       expect(prompt).toContain("Business logic");
       expect(prompt).toContain("Database connection");
       expect(prompt).toContain("Authentication concept");
-    });
-
-    it("includes layer information", () => {
-      const prompt = buildTourGenerationPrompt(sampleGraph);
       expect(prompt).toContain("API Layer");
       expect(prompt).toContain("Service Layer");
       expect(prompt).toContain("Data Layer");
-    });
-
-    it("requests JSON output format", () => {
-      const prompt = buildTourGenerationPrompt(sampleGraph);
       expect(prompt).toContain("JSON");
       expect(prompt).toContain("steps");
     });
@@ -160,16 +148,12 @@ describe("tour-generator", () => {
   });
 
   describe("generateHeuristicTour", () => {
-    it("starts with entry-point nodes", () => {
+    it("builds ordered layer steps from the entry point with separate concept steps", () => {
       const tour = generateHeuristicTour(sampleGraph);
       // Entry point node (0 incoming edges) is file:src/index.ts
       // It should appear in the first step's nodeIds
       const firstStepNodeIds = tour[0].nodeIds;
       expect(firstStepNodeIds).toContain("file:src/index.ts");
-    });
-
-    it("follows topological order", () => {
-      const tour = generateHeuristicTour(sampleGraph);
       // Collect all code node IDs in order across steps (excluding concept steps)
       const codeSteps = tour.filter(
         (s) => !s.title.toLowerCase().includes("concept"),
@@ -185,10 +169,6 @@ describe("tour-generator", () => {
       expect(indexPos).toBeLessThan(routesPos);
       expect(routesPos).toBeLessThan(servicePos);
       expect(servicePos).toBeLessThan(dbPos);
-    });
-
-    it("includes concept nodes in separate steps", () => {
-      const tour = generateHeuristicTour(sampleGraph);
       // There should be a step containing the concept node
       const conceptStep = tour.find((s) =>
         s.nodeIds.includes("concept:auth-flow"),
@@ -201,17 +181,9 @@ describe("tour-generator", () => {
       for (const fileId of fileNodeIds) {
         expect(conceptStep!.nodeIds).not.toContain(fileId);
       }
-    });
-
-    it("assigns order numbers sequentially", () => {
-      const tour = generateHeuristicTour(sampleGraph);
-      for (let i = 0; i < tour.length; i++) {
-        expect(tour[i].order).toBe(i + 1);
+      for (const [index, step] of tour.entries()) {
+        expect(step.order).toBe(index + 1);
       }
-    });
-
-    it("groups nodes by layer when layers exist", () => {
-      const tour = generateHeuristicTour(sampleGraph);
       // With layers, steps should reference layer names
       const stepTitles = tour.map((s) => s.title);
       // Should have steps that reference the layer names
@@ -221,10 +193,6 @@ describe("tour-generator", () => {
       expect(hasApiLayer).toBe(true);
       expect(hasServiceLayer).toBe(true);
       expect(hasDataLayer).toBe(true);
-    });
-
-    it("produces valid TourStep objects", () => {
-      const tour = generateHeuristicTour(sampleGraph);
       for (const step of tour) {
         expect(typeof step.order).toBe("number");
         expect(typeof step.title).toBe("string");

@@ -4,6 +4,8 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { extractStructure } from '../../../understand-anything-plugin/skills/understand/extract-structure.mjs';
+import { completeBatch } from '../../../understand-anything-plugin/skills/understand/complete-batch.mjs';
+import { materializeBatch } from '../../../understand-anything-plugin/skills/understand/materialize-batch.mjs';
 import { readBatchOutput, validateFullAnalysis } from '../../../understand-anything-plugin/skills/understand/full-analysis-contract.mjs';
 
 const skill = resolve('understand-anything-plugin/skills/understand');
@@ -37,8 +39,7 @@ async function fixture() {
   const structurePath = join(inter, 'structure-1.json');
   save(structurePath, { ...extraction, ...identity, batchIndex: 1 });
   save(join(inter, 'batch-10.json'), { nodes: [{ ...annotation('file:neighbor.ts', 'Exports a marker'), type: 'file', name: 'neighbor.ts', filePath: 'neighbor.ts' }], edges: [] });
-  const completed = run('complete-batch.mjs', root, '10', '1');
-  expect(completed.status, completed.stderr).toBe(0);
+  completeBatch(root, 10, 1);
   return { root, inter, batch, structurePath, outputPath: join(inter, 'batch-1.json'), receiptPath: join(inter, 'batch-1.complete.json') };
 }
 
@@ -48,23 +49,21 @@ function annotations(nodeCount) {
     ...Array.from({ length: nodeCount - 1 }, (_, index) => annotation(`function:values.ts:value${index}`, `Returns ${index}`))], edges: [] };
 }
 
-function materialize(f, document) {
+function materialize(f, document, cli = false) {
   const path = join(f.inter, 'semantic-1.json');
   save(path, document);
-  return run('materialize-batch.mjs', f.root, f.structurePath, path, f.outputPath);
+  if (cli) return run('materialize-batch.mjs', f.root, f.structurePath, path, f.outputPath);
+  return materializeBatch(f.root, f.structurePath, path, f.outputPath);
 }
 
 function materializeSuccessfully(f, nodeCount) {
-  const result = materialize(f, annotations(nodeCount));
-  expect(result.status, result.stderr).toBe(0);
-  return JSON.parse(result.stdout);
+  return materialize(f, annotations(nodeCount));
 }
 
 function complete(f, result) {
   const failurePath = join(f.inter, 'failures-1.json');
   save(failurePath, result.failures);
-  const completed = run('complete-batch.mjs', f.root, '1', String(result.partCount), failurePath);
-  expect(completed.status, completed.stderr).toBe(0);
+  completeBatch(f.root, 1, result.partCount, failurePath);
   const { analysis } = validateFullAnalysis(f.root);
   expect(analysis.status).toBe(result.failures.length ? 'partial' : 'complete');
 }
@@ -75,6 +74,25 @@ function snapshot(f) {
 }
 
 describe('batch output replacement', () => {
+  it('materializes and records persisted batch output through both CLI entry points', async () => {
+    const f = await fixture();
+    const materialized = materialize(f, annotations(61), true);
+    expect(materialized.status, materialized.stderr).toBe(0);
+    const result = JSON.parse(materialized.stdout);
+    expect(result.partCount).toBe(2);
+    const completed = run('complete-batch.mjs', f.root, '1', String(result.partCount));
+    expect(completed.status, completed.stderr).toBe(0);
+    expect(completed.stdout).toBe('Recorded batch 1: 2 part(s), 0 failure(s)\n');
+    expect(validateFullAnalysis(f.root).analysis.status).toBe('complete');
+    expect(JSON.parse(readFileSync(f.receiptPath, 'utf8')).parts.map(part => part.name))
+      .toEqual(result.parts.map(path => basename(path)));
+    const before = snapshot(f);
+    const invalid = run('complete-batch.mjs', f.root, '1', '1');
+    expect(invalid.status).not.toBe(0);
+    expect(invalid.stderr).toContain('part');
+    expect(snapshot(f)).toEqual(before);
+  });
+
   it.each([[61, 60], [60, 61], [121, 61], [61, 121], [61, 61], [60, 0], [61, 0], [0, 61]])(
     'replaces %i-node output with %i-node output and completes the current batch', async (beforeCount, afterCount) => {
       const f = await fixture();
@@ -103,7 +121,7 @@ describe('batch output replacement', () => {
     const f = await fixture();
     complete(f, materializeSuccessfully(f, 61));
     const before = snapshot(f);
-    const invalid = materialize(f, { nodes: [], edges: [] });
+    const invalid = materialize(f, { nodes: [], edges: [] }, true);
     expect(invalid.status).not.toBe(0);
     expect(invalid.stderr).toContain('Missing whole-file annotation');
     expect(snapshot(f)).toEqual(before);
@@ -116,7 +134,7 @@ describe('batch output replacement', () => {
     complete(f, materializeSuccessfully(f, 61));
     const before = snapshot(f);
     mkdirSync(f.outputPath);
-    const result = materialize(f, annotations(60));
+    const result = materialize(f, annotations(60), true);
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain('regular file');
     for (const [name, content] of Object.entries(before)) expect(readFileSync(join(f.inter, name), 'utf8')).toBe(content);
