@@ -319,42 +319,44 @@ export const semanticContextTests = () => describe('incremental outgoing semanti
   });
 });
 
+function checkpointFixture() {
+  const files = Object.fromEntries(['guides', 'config'].flatMap(directory =>
+    Array.from({ length: 6 }, (_, index) => [`${directory}/${index}.md`, `# ${directory} ${index}\nRelease one instructions.\n`]),
+  ));
+  for (let index = 0; index < 16; index++) files[`stable/${index}.md`] = `# Reference ${index}\nStable documentation.\n`;
+  const result = setupRepository(files);
+  const intermediate = join(result.root, '.ua', 'intermediate');
+  const changed = Object.keys(files).filter(filename => !filename.startsWith('stable/'));
+  for (const filename of changed) writeProjectFile(result.root, filename, files[filename].replace('Release one', 'Release two'));
+  const headCommit = commit(result.root, 'update release instructions');
+  const read = name => JSON.parse(readFileSync(join(intermediate, name), 'utf8'));
+  const write = (name, value) => writeFileSync(join(intermediate, name), JSON.stringify(value));
+  const persisted = () => ['knowledge-graph.json', 'fingerprints.json', 'meta.json']
+    .map(name => readFileSync(join(result.root, '.ua', name), 'utf8'));
+  const prepareAll = (extra = []) => {
+    prepare(result.root, result.baseCommit, extra);
+    run(process.execPath, [join(skillDir, 'compute-batches.mjs'), result.root,
+      `--changed-files=${join(intermediate, 'changed-files.json')}`], result.root);
+    run(process.execPath, [join(skillDir, 'prepare-structure.mjs'), result.root, '1'], result.root);
+    return read('analysis-schedule.json');
+  };
+  const complete = (batchIndex, { receipt = true, full = false } = {}) => {
+    const structure = read(`structure-${batchIndex}.json`);
+    write(`semantic-${batchIndex}.json`, { nodes: structure.results.map(file => ({
+      id: `document:${file.path}`, summary: readFileSync(join(result.root, file.path), 'utf8').split('\n').slice(1).join(' ').trim(),
+      tags: ['release'], complexity: 'simple',
+    })), edges: [] });
+    const output = run(process.execPath, [join(skillDir, 'materialize-batch.mjs'), result.root,
+      join(intermediate, `structure-${batchIndex}.json`), join(intermediate, `semantic-${batchIndex}.json`),
+      join(intermediate, `batch-${batchIndex}.json`)], result.root);
+    if (receipt) run(process.execPath, [join(skillDir, full ? 'complete-batch.mjs' : 'complete-incremental-batch.mjs'), result.root,
+      String(batchIndex), String(JSON.parse(output.stdout).partCount)], result.root);
+  };
+  return { ...result, intermediate, headCommit, read, write, persisted, prepareAll, complete };
+}
+
 export const checkpointTests = () => describe('durable incremental batch checkpoints', () => {
-  function fixture() {
-    const files = Object.fromEntries(['guides', 'config'].flatMap(directory =>
-      Array.from({ length: 6 }, (_, index) => [`${directory}/${index}.md`, `# ${directory} ${index}\nRelease one instructions.\n`]),
-    ));
-    for (let index = 0; index < 16; index++) files[`stable/${index}.md`] = `# Reference ${index}\nStable documentation.\n`;
-    const result = setupRepository(files);
-    const intermediate = join(result.root, '.ua', 'intermediate');
-    const changed = Object.keys(files).filter(filename => !filename.startsWith('stable/'));
-    for (const filename of changed) writeProjectFile(result.root, filename, files[filename].replace('Release one', 'Release two'));
-    const headCommit = commit(result.root, 'update release instructions');
-    const read = name => JSON.parse(readFileSync(join(intermediate, name), 'utf8'));
-    const write = (name, value) => writeFileSync(join(intermediate, name), JSON.stringify(value));
-    const persisted = () => ['knowledge-graph.json', 'fingerprints.json', 'meta.json']
-      .map(name => readFileSync(join(result.root, '.ua', name), 'utf8'));
-    const prepareAll = (extra = []) => {
-      prepare(result.root, result.baseCommit, extra);
-      run(process.execPath, [join(skillDir, 'compute-batches.mjs'), result.root,
-        `--changed-files=${join(intermediate, 'changed-files.json')}`], result.root);
-      run(process.execPath, [join(skillDir, 'prepare-structure.mjs'), result.root, '1'], result.root);
-      return read('analysis-schedule.json');
-    };
-    const complete = (batchIndex, { receipt = true, full = false } = {}) => {
-      const structure = read(`structure-${batchIndex}.json`);
-      write(`semantic-${batchIndex}.json`, { nodes: structure.results.map(file => ({
-        id: `document:${file.path}`, summary: readFileSync(join(result.root, file.path), 'utf8').split('\n').slice(1).join(' ').trim(),
-        tags: ['release'], complexity: 'simple',
-      })), edges: [] });
-      const output = run(process.execPath, [join(skillDir, 'materialize-batch.mjs'), result.root,
-        join(intermediate, `structure-${batchIndex}.json`), join(intermediate, `semantic-${batchIndex}.json`),
-        join(intermediate, `batch-${batchIndex}.json`)], result.root);
-      if (receipt) run(process.execPath, [join(skillDir, full ? 'complete-batch.mjs' : 'complete-incremental-batch.mjs'), result.root,
-        String(batchIndex), String(JSON.parse(output.stdout).partCount)], result.root);
-    };
-    return { ...result, intermediate, headCommit, read, write, persisted, prepareAll, complete };
-  }
+  const fixture = checkpointFixture;
 
   it('resumes verified batches after process interruption and publishes only after all receipts exist', () => {
     const current = fixture();
@@ -474,6 +476,11 @@ export const checkpointTests = () => describe('durable incremental batch checkpo
     expect(fresh.batches).toHaveLength(2);
   });
 
+});
+
+export const fullCheckpointTests = () => describe('durable incremental batch checkpoints', () => {
+  const fixture = checkpointFixture;
+
   it('retains verified full-analysis receipts while scheduling only unfinished batches', () => {
     const current = fixture();
     expect(JSON.parse(run(process.execPath, [join(skillDir, 'analysis-status.mjs'), current.root], current.root).stdout))
@@ -575,7 +582,7 @@ export const checkpointTests = () => describe('durable incremental batch checkpo
   }, 90_000);
 });
 
-export const symbolPublicationTests = () => describe('incremental symbol publication gate', () => {
+export const symbolDeletionTests = () => describe('incremental symbol publication gate', () => {
   it.each([
     ['rb', 'class A\n def run; end\nend\nclass B; end\n', 'class A\n def keep; end\nend\nclass B\n attr_reader :run\nend\n'],
     ['ts', 'class A { run() {} }\nclass B {}\n', 'class A { keep() {} }\nclass B {}\nObject.defineProperty(B.prototype, "run", { value() {} });\n'],
@@ -616,6 +623,9 @@ export const symbolPublicationTests = () => describe('incremental symbol publica
     expect(published.nodes.some(node => node.id === method.id)).toBe(false);
   });
 
+});
+
+export const dynamicSymbolPublicationTests = () => describe('incremental symbol publication gate', () => {
   it.each([
     ['rb', 'class A\n def run; end\nend\n', 'class A\n def keep; end\n define_method(("r" + "un").to_sym) { 1 }\nend\n'],
     ['rb', 'class A\n def run; end\nend\n', 'class A\n def keep; end\n attr(("r" + "un").to_sym)\nend\n'],
@@ -679,6 +689,9 @@ export const symbolPublicationTests = () => describe('incremental symbol publica
     expect(f.persisted()).toEqual(before);
   });
 
+});
+
+export const symbolPublicationTests = () => describe('incremental symbol publication gate', () => {
   it('checks generic method identity against source when both graphs omit every class node', () => {
     const f = symbolFixture(2, { 'src/a.ts': 'export class A { run() {} }\n' });
     const generic = { ...f.methodNodes[0], id: 'function:src/a.ts:run', name: 'run', lineRange: [1, 1] };
@@ -1474,7 +1487,7 @@ export const inboundEdgeTests = () => describe('edges from unchanged files into 
   });
 });
 
-export const recoveryTests = () => describe('prepare-incremental.mjs', () => {
+export const namespaceRecoveryTests = () => describe('prepare-incremental.mjs', () => {
   it.each(['namespace', 'project-reference', 'delete', 'rename', 'documentation'])('refreshes complete C# namespace metadata after a %s update', operation => {
     const { root, baseCommit } = setupRepository({
       'App/App.csproj': '<Project><ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup></Project>',
@@ -1518,6 +1531,9 @@ export const recoveryTests = () => describe('prepare-incremental.mjs', () => {
     }
   }, 90_000);
 
+});
+
+export const recoveryTests = () => describe('prepare-incremental.mjs', () => {
   it.each(['architecture', 'tour'])('dispatches a pending %s phase alongside a new source edit', stage => {
     const f = symbolFixture(2);
     const graph = JSON.parse(f.persisted()[0]);
